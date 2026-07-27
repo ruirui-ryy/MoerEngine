@@ -510,15 +510,39 @@ void RasterUI::ShowConfig() {
     }
 
     // MARK: SSR
-    if (ImGui::TreeNode("SSR", "SSR: [%s]", (m_config.ssr_is_ssr_enabled == 1 ? "Enable" : "Disable"))) {
-        if (ImGui::Selectable("Enable", m_config.ssr_is_ssr_enabled == 1)) {
+    if (ImGui::TreeNode(
+            "SSR",
+            "SSR Trace: [%s]",
+            (m_config.ssr_is_ssr_enabled == 1 ? "Enable" : "Disable")
+        )) {
+        if (ImGui::Selectable("Enable Trace", m_config.ssr_is_ssr_enabled == 1)) {
             m_config.ssr_is_ssr_enabled = 1;
         }
         draw_border();
-        if (ImGui::Selectable("Disable", m_config.ssr_is_ssr_enabled == 0)) {
+        if (ImGui::Selectable("Disable Trace", m_config.ssr_is_ssr_enabled == 0)) {
             m_config.ssr_is_ssr_enabled = 0;
         }
         draw_border();
+
+        ImGui::Checkbox("Composite SSR", &m_config.ssr_is_composite_enabled);
+
+        static const char* ssr_debug_view_names[] = {
+            "None",
+            "Radiance",
+            "Hit Mask",
+            "Hit UV",
+            "Hit Distance",
+            "Edge Factor",
+        };
+        int ssr_debug_view = static_cast<int>(m_config.ssr_debug_view);
+        if (ImGui::Combo(
+                "Debug View",
+                &ssr_debug_view,
+                ssr_debug_view_names,
+                IM_ARRAYSIZE(ssr_debug_view_names)
+            )) {
+            m_config.ssr_debug_view = static_cast<ESsrDebugView>(ssr_debug_view);
+        }
 
         if (m_config.ssr_is_ssr_enabled == 1) {
             ImGui::Checkbox("Enable Jitter", &m_config.ssr_is_enable_jitter);

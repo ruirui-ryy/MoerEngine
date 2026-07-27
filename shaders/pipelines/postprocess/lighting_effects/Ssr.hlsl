@@ -1,8 +1,3 @@
-/**
-  * SSAO implementation
-  * Reference: GAMES202
-  */
-
 #include "core/common/Bindless.hlsl"
 #include "core/common/Common.hlsl"
 BINDLESS_BINDINGS(3, 2, 4, 5)
@@ -11,129 +6,363 @@ BINDLESS_BINDINGS(3, 2, 4, 5)
 
 [[vk::push_constant]] ConstantBuffer<Moer::SsrPipelineBindlessParam> param;
 
+struct SsrHit {
+    float3 radiance;
+    float2 hit_uv;
+    float3 hit_world_position;
+    float  hit_distance;
+    float  edge_factor;
+    bool   valid;
+    bool   left_screen;
+    bool   invalid_value;
+};
+
+struct SsrOutput {
+    float4 composite : SV_Target0;
+    float4 radiance  : SV_Target1;
+    float4 hit_data  : SV_Target2;
+    float4 lobe      : SV_Target3;
+};
+
 float linearize_depth(float depth) {
-    // 1.0 - d => reverse z to regular z
-    return param.near_clip * param.far_clip / (param.far_clip + (1.0 - depth) * (param.near_clip - param.far_clip));
+    // Convert reverse-Z depth to a positive view-space distance.
+    return param.near_clip * param.far_clip
+        / (param.far_clip + (1.0 - depth) * (param.near_clip - param.far_clip));
 }
 
 float get_depth(float2 uv) {
-    return TextureHandle(param.depth_tex).Sample2D<float>(uv).x;
+    return TextureHandle(param.depth_tex).Sample2D<float>(uv);
 }
 
-bool should_apply_ssr(float2 uv) { // the performance cost is so high
+bool should_apply_ssr(float2 uv) {
     if (param.ssr_is_force_ground_enable_ssr == 1) {
-        float3 normal = Raster::UnpackNormal(TextureHandle(param.normal_tex).Sample2D<float3>(uv));
-        if (normal.y + 0.001 >= 1.0) return true;
+        float3 normal =
+            Raster::UnpackNormal(TextureHandle(param.normal_tex).Sample2D<float3>(uv));
+        if (normal.y + 0.001 >= 1.0) {
+            return true;
+        }
     }
 
-    float2 metallic_roughness = TextureHandle(param.gbuffer_metal_rough_ao).Sample2D<float2>(uv);
+    float2 metallic_roughness =
+        TextureHandle(param.gbuffer_metal_rough_ao).Sample2D<float2>(uv);
 
-    if (metallic_roughness.x < param.ssr_metallic_threshold) return false;
-    if (metallic_roughness.y > param.ssr_roughness_threshold) return false;
+    if (metallic_roughness.x < param.ssr_metallic_threshold) {
+        return false;
+    }
+    if (metallic_roughness.y > param.ssr_roughness_threshold) {
+        return false;
+    }
     return true;
 }
 
-float3 apply_view_projection(float3 position) {
-    float4 p = mul(param.world2clip, float4(position, 1.0));
-    p /= p.w;
-    // 两个究极大坑�?
-    // p.z is not needed to apply f(x) = x * 0.5 + 0.5;
-    // p.y is need to clip y;
-    return float3(p.x * 0.5 + 0.5, -p.y * 0.5 + 0.5, p.z);
+bool is_uv_inside(float2 uv) {
+    return all(uv >= 0.0) && all(uv <= 1.0);
 }
 
-// to approximate sqrt(x) when x is in [0, 1]
-float sqrt1(float x) {
-    return x * (2.0 - x);
+bool is_uvd_inside(float3 uvd) {
+    return is_uv_inside(uvd.xy) && uvd.z >= 0.0 && uvd.z <= 1.0;
 }
 
-float4 ssr_sample_color(float2 uv) {
-    return float4(
-        TextureHandle(param.color_tex).Sample2D<float4>(uv).rgb,
-        sqrt1(1.0 - max(abs(uv.x - 0.5), abs(uv.y - 0.5)) * 2.0) // this term will fade ssr effect around the screen
-    );
+bool is_finite_float(float value) {
+    return !isnan(value) && !isinf(value);
 }
 
-float3 ssr_ray_tracing(float3 color, float3 test_point, float3 direction, float fresnel, float jitter) {
-    bool hit = false;
-    float4 hit_color = float4(0, 0, 0, 0);
-    float3 uvd;
+bool is_finite_float2(float2 value) {
+    return !any(isnan(value)) && !any(isinf(value));
+}
+
+bool is_finite_float3(float3 value) {
+    return !any(isnan(value)) && !any(isinf(value));
+}
+
+float compute_edge_factor(float2 projected_uv) {
+    float2 centered_uv = projected_uv * 2.0 - 1.0;
+    return clamp(dot(centered_uv, centered_uv), 0.0, 2.0);
+}
+
+float compute_normalized_hit_distance(
+    float3 primary_hit_position,
+    float3 secondary_hit_position
+) {
+    float d1 = distance(param.camera_position, primary_hit_position);
+    float d2 = distance(primary_hit_position, secondary_hit_position);
+    return saturate(d2 / max(d1 + d2, 1e-6));
+}
+
+bool project_world_to_uvd(float3 position, out float3 uvd) {
+    float4 clip_position = mul(param.world2clip, float4(position, 1.0));
+    if (!is_finite_float(clip_position.w) || abs(clip_position.w) <= 1e-6) {
+        uvd = float3(0.0, 0.0, 0.0);
+        return false;
+    }
+
+    float3 ndc = clip_position.xyz / clip_position.w;
+    uvd = float3(ndc.x * 0.5 + 0.5, -ndc.y * 0.5 + 0.5, ndc.z);
+    return is_finite_float3(uvd);
+}
+
+float3 sample_reflection_radiance(float2 uv) {
+    return TextureHandle(param.color_tex).Sample2D<float4>(uv).rgb;
+}
+
+SsrHit make_ssr_miss() {
+    SsrHit hit;
+    hit.radiance           = float3(0.0, 0.0, 0.0);
+    hit.hit_uv             = float2(0.0, 0.0);
+    hit.hit_world_position = float3(0.0, 0.0, 0.0);
+    hit.hit_distance       = 0.0;
+    hit.edge_factor        = 0.0;
+    hit.valid              = false;
+    hit.left_screen        = false;
+    hit.invalid_value      = false;
+    return hit;
+}
+
+SsrHit trace_ssr(
+    float3 primary_hit_position,
+    float3 ray_origin,
+    float3 step_direction,
+    float  jitter
+) {
+    SsrHit result = make_ssr_miss();
+    float3 test_point = ray_origin;
+    float2 last_projected_uv = float2(0.5, 0.5);
 
     for (uint i = 0; i < param.ssr_sample_count; i++) {
         float3 last_point = test_point;
-        test_point += direction * pow(float(i + 1) + jitter, 1.46); // 使得每次采样步长增加
-        // uvd <=> test point in clip space <=> uv + depth
-        uvd = apply_view_projection(test_point);
+        test_point += step_direction * pow(float(i + 1) + jitter, 1.46);
 
-        if (
-            uvd.x < 0
-            || uvd.x > 1
-            || uvd.y < 0
-            || uvd.y > 1
-            || uvd.z < 0
-            || uvd.z > 1
-        ) {
-            hit = true;
-            break;
+        float3 uvd;
+        if (!project_world_to_uvd(test_point, uvd)) {
+            result.invalid_value = true;
+            return result;
         }
 
-        float sample_depth = linearize_depth(get_depth(uvd.xy));
-        float test_depth = linearize_depth(uvd.z);
+        if (!is_uvd_inside(uvd)) {
+            result.left_screen = true;
+            result.edge_factor = compute_edge_factor(uvd.xy);
+            return result;
+        }
 
-        bool magic_formula = (test_depth - sample_depth) < 0.001 * (1.0 + test_depth * 200.0 + float(i)); // 去除锯齿/波纹
+        last_projected_uv = uvd.xy;
+
+        float raw_sample_depth = get_depth(uvd.xy);
+        if (raw_sample_depth < 1e-6) {
+            continue;
+        }
+
+        float sample_depth = linearize_depth(raw_sample_depth);
+        float test_depth = linearize_depth(uvd.z);
+        bool magic_formula =
+            (test_depth - sample_depth)
+            < 0.001 * (1.0 + test_depth * 200.0 + float(i));
 
         if (sample_depth < test_depth && magic_formula) {
-            direction = test_point - last_point;
-            test_point = last_point;
-            float s = 1.0;
+            float3 search_direction = test_point - last_point;
+            float3 search_point = last_point;
+            float search_sign = 1.0;
+            float hit_raw_depth = raw_sample_depth;
 
-            // use binary search instead
-            // TODO: use HiZ to accelerate
+            // TODO: replace this binary search with Hi-Z traversal.
             for (uint j = 0; j < 4; j++) {
-                direction *= 0.5;
-                test_point += direction * s;
-                uvd = apply_view_projection(test_point);
-                sample_depth = linearize_depth(get_depth(uvd.xy));
+                search_direction *= 0.5;
+                search_point += search_direction * search_sign;
+
+                if (!project_world_to_uvd(search_point, uvd)) {
+                    SsrHit invalid_hit = make_ssr_miss();
+                    invalid_hit.invalid_value = true;
+                    return invalid_hit;
+                }
+
+                if (!is_uvd_inside(uvd)) {
+                    SsrHit offscreen_hit = make_ssr_miss();
+                    offscreen_hit.left_screen = true;
+                    offscreen_hit.edge_factor = compute_edge_factor(uvd.xy);
+                    return offscreen_hit;
+                }
+
+                last_projected_uv = uvd.xy;
+                hit_raw_depth = get_depth(uvd.xy);
+                if (hit_raw_depth < 1e-6) {
+                    result.edge_factor = compute_edge_factor(last_projected_uv);
+                    return result;
+                }
+
+                sample_depth = linearize_depth(hit_raw_depth);
                 test_depth = linearize_depth(uvd.z);
-                s = (sample_depth < test_depth) ? -1.0 : 1.0;
+                search_sign = (sample_depth < test_depth) ? -1.0 : 1.0;
             }
 
-            hit = true;
-            hit_color = ssr_sample_color(uvd.xy);
-            break;
+            float3 hit_world_position =
+                WorldPosFromDepth(hit_raw_depth, uvd.xy, param.clip2world);
+
+            result.radiance = sample_reflection_radiance(uvd.xy);
+            result.hit_uv = uvd.xy;
+            result.hit_world_position = hit_world_position;
+            result.hit_distance =
+                compute_normalized_hit_distance(primary_hit_position, hit_world_position);
+            result.edge_factor = compute_edge_factor(uvd.xy);
+            result.valid = true;
+
+            if (
+                !is_finite_float3(result.radiance)
+                || !is_finite_float2(result.hit_uv)
+                || !is_finite_float3(result.hit_world_position)
+                || !is_finite_float(result.hit_distance)
+                || !is_finite_float(result.edge_factor)
+            ) {
+                SsrHit invalid_hit = make_ssr_miss();
+                invalid_hit.invalid_value = true;
+                return invalid_hit;
+            }
+
+            return result;
         }
     }
 
-    if (!hit) {
-        hit_color = ssr_sample_color(uvd.xy);
-    }
-
-    return lerp(color, hit_color.rgb, hit_color.a * fresnel);
+    result.edge_factor = compute_edge_factor(last_projected_uv);
+    return result;
 }
 
-float3 ssr(float3 color, float2 uv) {
-    float3 normal = TextureHandle(param.normal_tex).Sample2D<float4>(uv).rgb * 2.0 - 1.0;
-    float3 position = WorldPosFromDepthTexture(param.depth_tex, uv, param.clip2world);
+SsrHit evaluate_ssr(float2 uv, out float reflection_weight) {
+    reflection_weight = 0.0;
 
-    float3 camera_to_pixel = normalize(position - param.camera_position);
+    float primary_depth = get_depth(uv);
+    if (primary_depth < 1e-6) {
+        return make_ssr_miss();
+    }
+
+    float3 normal =
+        Raster::UnpackNormal(TextureHandle(param.normal_tex).Sample2D<float3>(uv));
+    float normal_length_squared = dot(normal, normal);
+    if (!is_finite_float3(normal) || normal_length_squared <= 1e-8) {
+        SsrHit invalid_hit = make_ssr_miss();
+        invalid_hit.invalid_value = !is_finite_float3(normal);
+        return invalid_hit;
+    }
+    normal *= rsqrt(normal_length_squared);
+
+    float3 primary_hit_position =
+        WorldPosFromDepth(primary_depth, uv, param.clip2world);
+    if (!is_finite_float3(primary_hit_position)) {
+        SsrHit invalid_hit = make_ssr_miss();
+        invalid_hit.invalid_value = true;
+        return invalid_hit;
+    }
+
+    float3 camera_to_pixel = primary_hit_position - param.camera_position;
+    float camera_to_pixel_length_squared = dot(camera_to_pixel, camera_to_pixel);
+    if (
+        !is_finite_float3(camera_to_pixel)
+        || camera_to_pixel_length_squared <= 1e-8
+    ) {
+        SsrHit invalid_hit = make_ssr_miss();
+        invalid_hit.invalid_value = !is_finite_float3(camera_to_pixel);
+        return invalid_hit;
+    }
+    camera_to_pixel *= rsqrt(camera_to_pixel_length_squared);
+
     float3 reflect_dir = normalize(reflect(camera_to_pixel, normal));
+    if (!is_finite_float3(reflect_dir)) {
+        SsrHit invalid_hit = make_ssr_miss();
+        invalid_hit.invalid_value = true;
+        return invalid_hit;
+    }
 
-    float fresnel = 0.02 + 0.98 * pow(1.0 - dot(reflect_dir, normal), 2.0);
+    reflection_weight =
+        0.02 + 0.98 * pow(1.0 - dot(reflect_dir, normal), 2.0);
 
-    float jitter = param.ssr_is_enable_jitter
+    float jitter = param.ssr_is_enable_jitter != 0
         ? fmod(uv.x * param.resolution.x + uv.y * param.resolution.y, 4.0) * 0.25
-        : 0.0f;
+        : 0.0;
 
-    return ssr_ray_tracing(color, position + normal * 0.1, reflect_dir * param.ssr_step_base, fresnel, jitter);
+    float3 ray_origin = primary_hit_position + normal * 0.1;
+    float3 step_direction = reflect_dir * param.ssr_step_base;
+
+    return trace_ssr(
+        primary_hit_position,
+        ray_origin,
+        step_direction,
+        jitter
+    );
 }
 
-float4 main(float2 uv : TEXCOORD0) : SV_TARGET {
-
-    float3 color = TextureHandle(param.color_tex).Sample2D<float4>(uv).rgb;
-
-    if (!should_apply_ssr(uv)) {
-        return float4(color, 1.0);
-    } else {
-        return float4(ssr(color, uv), 1.0);
+float3 composite_ssr(
+    float3 input_color,
+    SsrHit hit,
+    float reflection_weight
+) {
+    if (param.ssr_is_composite_enabled == 0 || !hit.valid) {
+        return input_color;
     }
+
+    return lerp(input_color, hit.radiance, saturate(reflection_weight));
+}
+
+float3 visualize_ssr_debug(SsrHit hit) {
+    if (hit.invalid_value) {
+        return float3(1.0, 0.0, 1.0);
+    }
+
+    switch (param.ssr_debug_view) {
+        case Moer::SSR_DEBUG_RADIANCE:
+            return hit.radiance;
+        case Moer::SSR_DEBUG_HIT_MASK:
+            return hit.valid
+                ? float3(1.0, 1.0, 1.0)
+                : float3(0.0, 0.0, 0.0);
+        case Moer::SSR_DEBUG_HIT_UV:
+            return float3(hit.hit_uv, 0.0);
+        case Moer::SSR_DEBUG_HIT_DISTANCE:
+            return float3(
+                hit.hit_distance,
+                hit.hit_distance,
+                hit.hit_distance
+            );
+        case Moer::SSR_DEBUG_EDGE_FACTOR:
+            return float3(
+                hit.edge_factor * 0.5,
+                hit.edge_factor * 0.5,
+                hit.edge_factor * 0.5
+            );
+        default:
+            return float3(0.0, 0.0, 0.0);
+    }
+}
+
+SsrOutput main(float2 uv : TEXCOORD0) {
+    SsrOutput output;
+    output.composite = float4(0.0, 0.0, 0.0, 0.0);
+    output.radiance = float4(0.0, 0.0, 0.0, 0.0);
+    output.hit_data = float4(0.0, 0.0, 0.0, 0.0);
+    output.lobe = float4(0.0, 0.0, 0.0, 0.0);
+
+    float3 input_color =
+        TextureHandle(param.color_tex).Sample2D<float4>(uv).rgb;
+    SsrHit hit = make_ssr_miss();
+    float reflection_weight = 0.0;
+
+    bool trace_pixel =
+        param.ssr_is_ssr_enabled != 0
+        && should_apply_ssr(uv);
+
+    if (trace_pixel) {
+        hit = evaluate_ssr(uv, reflection_weight);
+    }
+
+    float3 display_color =
+        composite_ssr(input_color, hit, reflection_weight);
+
+    if (param.ssr_debug_view != Moer::SSR_DEBUG_NONE) {
+        display_color = visualize_ssr_debug(hit);
+    }
+
+    output.composite = float4(display_color, 1.0);
+    output.radiance = float4(hit.radiance, hit.valid ? 1.0 : 0.0);
+    output.hit_data = float4(
+        hit.valid ? hit.hit_uv : float2(0.0, 0.0),
+        hit.valid ? hit.hit_distance : 0.0,
+        hit.edge_factor
+    );
+    return output;
 }
