@@ -75,6 +75,15 @@ static const UnorderedMap<EShadowMapMode, std::string> s_shadow_map_mode_name_ma
     {EShadowMapMode::CSM_AUTO, "CSM Auto"},
 };
 
+enum class ESsrDebugView : uint32_t {
+    NONE = 0,
+    RADIANCE,
+    HIT_MASK,
+    HIT_UV,
+    HIT_DISTANCE,
+    EDGE_FACTOR,
+};
+
 enum class EUpsampleMode {
     None = 0,
     BILINEAR,
@@ -256,6 +265,8 @@ struct RasterConfig {
     float ssr_roughness_threshold        = 0.5;
     float ssr_metallic_threshold         = 0.5;
     float ssr_step_base                  = 0.025;
+    bool          ssr_is_composite_enabled = true;
+    ESsrDebugView ssr_debug_view           = ESsrDebugView::NONE;
 
     // MARK: Bloom
     bool bloom_enabled = true;

@@ -39,7 +39,10 @@ public:
         GfxPsoCreateInfo pso_full_screen_info(
             RHIRasterizeInfo::Preset(),
             {},
-            {RHIColorAttachmentInfo::Preset(context.textures.ssr_output.tex->GetFormat())}
+            {RHIColorAttachmentInfo::Preset(context.textures.ssr_output.tex->GetFormat()),
+             RHIColorAttachmentInfo::Preset(context.textures.ssr_radiance.tex->GetFormat()),
+             RHIColorAttachmentInfo::Preset(context.textures.ssr_hit_data.tex->GetFormat()),
+             RHIColorAttachmentInfo::Preset(context.textures.ssr_lobe.tex->GetFormat())}
         );
 
         ssr_pipeline = context.manager.Raster()
@@ -54,11 +57,7 @@ public:
         const Camera&       camera,
         TextureWithHandle   input_image
     ) {
-        if (ui_config.ssr_is_ssr_enabled == 0) {
-            return input_image;
-        }
-
-        SsrPipelineBindlessParam param;
+        SsrPipelineBindlessParam param{};
         param.clip2world                     = Transpose(camera.GetViewProjectionMatrixInv());
         param.world2clip                     = Transpose(camera.GetViewProjectionMatrix());
         param.camera_position                = camera.GetPosition();
@@ -71,6 +70,9 @@ public:
         param.ssr_sample_count               = ui_config.ssr_sample_count;
         param.ssr_is_enable_jitter           = ui_config.ssr_is_enable_jitter;
         param.ssr_is_force_ground_enable_ssr = ui_config.ssr_is_force_ground_enable_ssr;
+        param.ssr_is_ssr_enabled             = ui_config.ssr_is_ssr_enabled ? 1u : 0u;
+        param.ssr_is_composite_enabled       = ui_config.ssr_is_composite_enabled ? 1u : 0u;
+        param.ssr_debug_view                 = static_cast<uint>(ui_config.ssr_debug_view);
         param.color_tex                      = input_image.hdl;
         param.normal_tex                     = context.textures.normal.hdl;
         param.depth_tex                      = context.textures.depth_linear_sampler.hdl;
@@ -81,7 +83,10 @@ public:
                 "SSR Pass",
                 context.textures.ssr_output.GetRect2D(),
                 std::move(RasterTool::GetFullScreenDrawDatas()),
-                ColorAttachment(context.textures.ssr_output.tex)
+                ColorAttachment(context.textures.ssr_output.tex),
+                ColorAttachment(context.textures.ssr_radiance.tex),
+                ColorAttachment(context.textures.ssr_hit_data.tex),
+                ColorAttachment(context.textures.ssr_lobe.tex)
             );
 
         return context.textures.ssr_output;
