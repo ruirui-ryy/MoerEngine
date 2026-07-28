@@ -82,6 +82,8 @@ enum class ESsrDebugView : uint32_t {
     HIT_UV,
     HIT_DISTANCE,
     EDGE_FACTOR,
+    LOBE_RADII,
+    LOBE_DIRECTION,
 };
 
 enum class EUpsampleMode {

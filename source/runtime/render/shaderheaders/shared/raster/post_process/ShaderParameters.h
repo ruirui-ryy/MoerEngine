@@ -128,12 +128,14 @@ struct BilateralFilterDenoiserPipelineBindlessParam {
     uint padding1;
 };
 
-static CONST uint SSR_DEBUG_NONE         = 0;
-static CONST uint SSR_DEBUG_RADIANCE     = 1;
-static CONST uint SSR_DEBUG_HIT_MASK     = 2;
-static CONST uint SSR_DEBUG_HIT_UV       = 3;
-static CONST uint SSR_DEBUG_HIT_DISTANCE = 4;
-static CONST uint SSR_DEBUG_EDGE_FACTOR  = 5;
+static CONST uint SSR_DEBUG_NONE           = 0;
+static CONST uint SSR_DEBUG_RADIANCE       = 1;
+static CONST uint SSR_DEBUG_HIT_MASK       = 2;
+static CONST uint SSR_DEBUG_HIT_UV         = 3;
+static CONST uint SSR_DEBUG_HIT_DISTANCE   = 4;
+static CONST uint SSR_DEBUG_EDGE_FACTOR    = 5;
+static CONST uint SSR_DEBUG_LOBE_RADII     = 6;
+static CONST uint SSR_DEBUG_LOBE_DIRECTION = 7;
 
 struct SsrPipelineBindlessParam {
     float4x4 clip2world;

@@ -533,6 +533,8 @@ void RasterUI::ShowConfig() {
             "Hit UV",
             "Hit Distance",
             "Edge Factor",
+            "Lobe Radii (x16)",
+            "Lobe Direction",
         };
         int ssr_debug_view = static_cast<int>(m_config.ssr_debug_view);
         if (ImGui::Combo(

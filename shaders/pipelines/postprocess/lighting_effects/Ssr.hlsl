@@ -1,5 +1,6 @@
 #include "core/common/Bindless.hlsl"
 #include "core/common/Common.hlsl"
+#include "core/math/STL.hlsli"
 BINDLESS_BINDINGS(3, 2, 4, 5)
 #include "pipelines/RasterCommon.hlsli"
 #include "shared/raster/ShaderParameters.h"
@@ -12,6 +13,7 @@ struct SsrHit {
     float3 hit_world_position;
     float  hit_distance;
     float  edge_factor;
+    float4 glossy_lobe;
     bool   valid;
     bool   left_screen;
     bool   invalid_value;
@@ -75,6 +77,10 @@ bool is_finite_float3(float3 value) {
     return !any(isnan(value)) && !any(isinf(value));
 }
 
+bool is_finite_float4(float4 value) {
+    return !any(isnan(value)) && !any(isinf(value));
+}
+
 float compute_edge_factor(float2 projected_uv) {
     float2 centered_uv = projected_uv * 2.0 - 1.0;
     return clamp(dot(centered_uv, centered_uv), 0.0, 2.0);
@@ -101,6 +107,124 @@ bool project_world_to_uvd(float3 position, out float3 uvd) {
     return is_finite_float3(uvd);
 }
 
+bool project_world_direction_to_screen(
+    float3 direction,
+    out float2 projected_direction
+) {
+    float4 clip_direction = mul(param.world2clip, float4(direction, 0.0));
+    if (
+        !is_finite_float(clip_direction.w)
+        || abs(clip_direction.w) <= 1e-6
+    ) {
+        projected_direction = float2(0.0, 0.0);
+        return false;
+    }
+
+    float2 ndc = clip_direction.xy / clip_direction.w;
+    projected_direction = float2(ndc.x * 0.5, -ndc.y * 0.5);
+    return is_finite_float2(projected_direction);
+}
+
+float4 compute_projected_glossy_lobe(
+    float3 normal,
+    float3 view_direction,
+    float3 pure_reflection_direction,
+    float  roughness
+) {
+    float2 pure_reflection_screen;
+    if (
+        !project_world_direction_to_screen(
+            pure_reflection_direction,
+            pure_reflection_screen
+        )
+    ) {
+        return float4(0.0, 0.0, 0.0, 0.0);
+    }
+
+    float pure_reflection_screen_length_squared =
+        dot(pure_reflection_screen, pure_reflection_screen);
+    float2 major_axis =
+        pure_reflection_screen_length_squared > 1e-8
+        ? pure_reflection_screen * rsqrt(pure_reflection_screen_length_squared)
+        : float2(1.0, 0.0);
+    float2 minor_axis = float2(-major_axis.y, major_axis.x);
+
+    float3x3 local_basis = STL::Geometry::GetBasis(normal);
+    float3 view_local =
+        STL::Geometry::RotateVector(local_basis, view_direction);
+    if (!is_finite_float3(view_local) || view_local.z <= 1e-6) {
+        return float4(0.0, 0.0, major_axis);
+    }
+
+    float clamped_roughness = clamp(roughness, 1e-3, 1.0);
+    float major_radius = 0.0;
+    float minor_radius = 0.0;
+    uint valid_sample_count = 0;
+
+    // Four deterministic low-discrepancy samples cover the 2D uniform
+    // variables consumed by VNDF without introducing temporal noise.
+    [unroll]
+    for (uint sample_index = 0; sample_index < 4; sample_index++) {
+        float radical_inverse =
+            float(sample_index & 1u) * 0.5
+            + float((sample_index >> 1u) & 1u) * 0.25;
+        float2 sample_uv = float2(
+            (float(sample_index) + 0.5) * 0.25,
+            radical_inverse + 0.125
+        );
+        float3 half_vector_local =
+            STL::ImportanceSampling::VNDF::GetRay(
+                sample_uv,
+                float2(clamped_roughness, clamped_roughness),
+                view_local,
+                1.0
+            );
+        float3 reflected_local =
+            reflect(-view_local, half_vector_local);
+        if (
+            !is_finite_float3(reflected_local)
+            || reflected_local.z <= 1e-6
+        ) {
+            continue;
+        }
+
+        float3 reflected_world = normalize(
+            STL::Geometry::RotateVectorInverse(local_basis, reflected_local)
+        );
+        float2 reflected_screen;
+        if (
+            !is_finite_float3(reflected_world)
+            || !project_world_direction_to_screen(
+                reflected_world,
+                reflected_screen
+            )
+        ) {
+            continue;
+        }
+
+        float2 lobe_offset = reflected_screen - pure_reflection_screen;
+        major_radius = max(
+            major_radius,
+            abs(dot(lobe_offset, major_axis))
+        );
+        minor_radius = max(
+            minor_radius,
+            abs(dot(lobe_offset, minor_axis))
+        );
+        valid_sample_count++;
+    }
+
+    if (valid_sample_count == 0) {
+        return float4(0.0, 0.0, major_axis);
+    }
+
+    // Screen-space radii larger than the full viewport carry no additional
+    // useful information and are clamped to keep the feature numerically stable.
+    major_radius = min(major_radius, 2.0);
+    minor_radius = min(minor_radius, 2.0);
+    return float4(major_radius, minor_radius, major_axis);
+}
+
 float3 sample_reflection_radiance(float2 uv) {
     return TextureHandle(param.color_tex).Sample2D<float4>(uv).rgb;
 }
@@ -112,6 +236,7 @@ SsrHit make_ssr_miss() {
     hit.hit_world_position = float3(0.0, 0.0, 0.0);
     hit.hit_distance       = 0.0;
     hit.edge_factor        = 0.0;
+    hit.glossy_lobe        = float4(0.0, 0.0, 0.0, 0.0);
     hit.valid              = false;
     hit.left_screen        = false;
     hit.invalid_value      = false;
@@ -279,12 +404,28 @@ SsrHit evaluate_ssr(float2 uv, out float reflection_weight) {
     float3 ray_origin = primary_hit_position + normal * 0.1;
     float3 step_direction = reflect_dir * param.ssr_step_base;
 
-    return trace_ssr(
+    float roughness =
+        TextureHandle(param.gbuffer_metal_rough_ao).Sample2D<float2>(uv).y;
+    float4 glossy_lobe = compute_projected_glossy_lobe(
+        normal,
+        -camera_to_pixel,
+        reflect_dir,
+        roughness
+    );
+
+    SsrHit result = trace_ssr(
         primary_hit_position,
         ray_origin,
         step_direction,
         jitter
     );
+    if (!is_finite_float4(glossy_lobe)) {
+        result.glossy_lobe = float4(0.0, 0.0, 0.0, 0.0);
+        result.invalid_value = true;
+    } else {
+        result.glossy_lobe = glossy_lobe;
+    }
+    return result;
 }
 
 float3 composite_ssr(
@@ -325,6 +466,14 @@ float3 visualize_ssr_debug(SsrHit hit) {
                 hit.edge_factor * 0.5,
                 hit.edge_factor * 0.5
             );
+        case Moer::SSR_DEBUG_LOBE_RADII:
+            return float3(
+                saturate(hit.glossy_lobe.x * 16.0),
+                saturate(hit.glossy_lobe.y * 16.0),
+                0.0
+            );
+        case Moer::SSR_DEBUG_LOBE_DIRECTION:
+            return float3(hit.glossy_lobe.zw * 0.5 + 0.5, 0.0);
         default:
             return float3(0.0, 0.0, 0.0);
     }
@@ -364,5 +513,6 @@ SsrOutput main(float2 uv : TEXCOORD0) {
         hit.valid ? hit.hit_distance : 0.0,
         hit.edge_factor
     );
+    output.lobe = hit.glossy_lobe;
     return output;
 }
