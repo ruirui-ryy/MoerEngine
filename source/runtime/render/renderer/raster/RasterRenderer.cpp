@@ -17,13 +17,18 @@
 #include "SkyboxPass.h"
 #include "SsrPass.h"
 #include "TonemappingPass.h"
+#include "config/ConfigManager.h"
 #include "debug/RenderDocApi.h"
 #include "misc/ScopedLogTimer.h"
 #include "scene/testcase/SceneTestCaseDispatcher.h"
 #include "scene/testcase/SceneTestCaseRunner.h"
+#include "taskgraph/TaskGraph.h"
 #include "window/WindowContext.h"
 
 #include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <format>
 #include <optional>
 #include <string_view>
 #include <utility>
@@ -40,6 +45,142 @@ namespace {
 float GetElapsedTimeSeconds() {
     static const auto s_start_time = std::chrono::steady_clock::now();
     return std::chrono::duration<float>(std::chrono::steady_clock::now() - s_start_time).count();
+}
+
+struct SsrExportTensor {
+    std::string name;
+    std::string channels_json;
+    Array<byte> data;
+};
+
+struct SsrDatasetReadback {
+    std::filesystem::path output_directory;
+    uint2                 resolution;
+    uint64                frame_index;
+    Array<SsrExportTensor> tensors;
+};
+
+void QueueSsrDatasetExport(
+    RasterContext& context,
+    RasterConfig&  config,
+    uint64         frame_index,
+    bool           temporal_output_valid
+) {
+    if (!config.ssr_export_requested || !temporal_output_valid) {
+        return;
+    }
+    config.ssr_export_requested = false;
+
+    auto readback = MakeShared<SsrDatasetReadback>();
+    readback->resolution = context.GetResolution();
+    readback->frame_index = frame_index;
+    readback->output_directory =
+        ConfigManager::GetInstance().GetWorkspacePath()
+        / "saved"
+        / "ssr_dataset"
+        / std::format("frame_{:06}", frame_index);
+    readback->tensors.reserve(5);
+
+    auto enqueue_texture = [&](std::string name, std::string channels_json, const TextureWithHandle& texture) {
+        SsrExportTensor& tensor = readback->tensors.emplace_back();
+        tensor.name = std::move(name);
+        tensor.channels_json = std::move(channels_json);
+        tensor.data.resize(texture.tex->GetMipByteSize(0));
+        context.cmd_list.CopyFrom(
+            texture.tex->GetView(),
+            std::span<byte>(tensor.data),
+            std::format("Read Back SSR Dataset {}", tensor.name)
+        );
+    };
+
+    enqueue_texture(
+        "ssr_radiance",
+        R"(["raw_reflection_r","raw_reflection_g","raw_reflection_b","hit_mask"])",
+        context.textures.ssr_radiance
+    );
+    enqueue_texture(
+        "ssr_hit_data",
+        R"(["hit_uv_x","hit_uv_y","normalized_hit_distance","edge_factor"])",
+        context.textures.ssr_hit_data
+    );
+    enqueue_texture(
+        "ssr_lobe",
+        R"(["major_radius","minor_radius","major_direction_x","major_direction_y"])",
+        context.textures.ssr_lobe
+    );
+    enqueue_texture(
+        "ssr_history_glossy",
+        R"(["history_r","history_g","history_b","warp_valid"])",
+        context.textures.ssr_history_glossy
+    );
+    enqueue_texture(
+        "ssr_history_geometry",
+        R"(["history_r","history_g","history_b","warp_valid"])",
+        context.textures.ssr_history_geometry
+    );
+
+    context.cmd_list.AddCallback([readback]() {
+        LambdaTask::Create([readback]() {
+            std::error_code error;
+            std::filesystem::create_directories(readback->output_directory, error);
+            if (error) {
+                LOG_ERROR(
+                    "Failed to create SSR dataset directory '{}': {}",
+                    readback->output_directory.generic_string(),
+                    error.message()
+                );
+                return;
+            }
+
+            for (const SsrExportTensor& tensor : readback->tensors) {
+                std::ofstream output(
+                    readback->output_directory / (tensor.name + ".bin"),
+                    std::ios::binary
+                );
+                if (!output) {
+                    LOG_ERROR("Failed to export SSR tensor '{}'.", tensor.name);
+                    return;
+                }
+                output.write(
+                    reinterpret_cast<const char*>(tensor.data.data()),
+                    static_cast<std::streamsize>(tensor.data.size())
+                );
+            }
+
+            std::ofstream metadata(readback->output_directory / "metadata.json");
+            if (!metadata) {
+                LOG_ERROR("Failed to export SSR dataset metadata.");
+                return;
+            }
+
+            metadata
+                << "{\n"
+                << "  \"width\": " << readback->resolution.x << ",\n"
+                << "  \"height\": " << readback->resolution.y << ",\n"
+                << "  \"frame_index\": " << readback->frame_index << ",\n"
+                << "  \"layout\": \"HWC\",\n"
+                << "  \"dtype\": \"float16\",\n"
+                << "  \"endianness\": \"little\",\n"
+                << "  \"color_space\": \"linear_hdr\",\n"
+                << "  \"history_source\": \"previous_raw_ssr_radiance_placeholder\",\n"
+                << "  \"ground_truth_included\": false,\n"
+                << "  \"tensors\": [\n";
+            for (size_t i = 0; i < readback->tensors.size(); i++) {
+                const SsrExportTensor& tensor = readback->tensors[i];
+                metadata
+                    << "    {\"name\":\"" << tensor.name
+                    << "\",\"file\":\"" << tensor.name
+                    << ".bin\",\"channels\":" << tensor.channels_json << "}";
+                metadata << (i + 1 < readback->tensors.size() ? ",\n" : "\n");
+            }
+            metadata << "  ]\n}\n";
+
+            LOG_INFO(
+                "Exported SSR training frame to '{}'.",
+                readback->output_directory.generic_string()
+            );
+        }).Dispatch();
+    });
 }
 
 } // namespace
@@ -200,6 +341,7 @@ bool RasterRenderer::RunSingle(const SharedPtr<EditorConfig> editor_config, cons
         raster_context.CreateFrameBuffers();
         // raster_context.UploadExternalFrameBuffers(); // 窗口大小变化时，外部纹理不会变化，所以不需要上传
         raster_context.AllocateFrameBuffers();
+        ssr_pass->InvalidateHistory();
 
 #if WITH_CUDA
         tensor_rt_pass->RecreateResource(
@@ -294,6 +436,7 @@ bool RasterRenderer::RunSingle(const SharedPtr<EditorConfig> editor_config, cons
         if (scene_tick_state.updated_transform) {
             raster_context.csm_data.shadow_cache_config_snapshot_valid = false;
             raster_context.InvalidateHiZHistory();
+            ssr_pass->InvalidateHistory();
         }
 
         // others
@@ -346,6 +489,12 @@ bool RasterRenderer::RunSingle(const SharedPtr<EditorConfig> editor_config, cons
 
         // - Screen Space Reflection
         processing_image = ssr_pass->Process(raster_context, raster_config, camera, processing_image);
+        QueueSsrDatasetExport(
+            raster_context,
+            raster_config,
+            time,
+            ssr_pass->HasValidTemporalOutput()
+        );
 
         // - Cooperative Ops
         processing_image = cooperative_ops_pass->Process(raster_context, raster_config, processing_image);

@@ -164,6 +164,22 @@ struct SsrPipelineBindlessParam {
     uint  gbuffer_metal_rough_ao;
 };
 
+struct SsrTemporalMatrixData {
+    float4x4 clip2world;
+    float4x4 previous_world2clip;
+};
+
+struct SsrTemporalReprojectionParam {
+    uint current_radiance_tex;
+    uint current_hit_data_tex;
+    uint current_lobe_tex;
+    uint history_radiance_tex;
+
+    uint depth_tex;
+    uint normal_tex;
+    uint history_valid;
+};
+
 struct SmaaSharedPipelineBindlessParam {
     float4x4 clip2world;
     float4x4 clip2prev_clip; // = previous_view_projection * current_inverse_view_projection

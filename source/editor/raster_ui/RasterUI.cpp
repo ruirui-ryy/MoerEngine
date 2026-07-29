@@ -555,6 +555,15 @@ void RasterUI::ShowConfig() {
             ImGui::SliderFloat("Metallic Threshold", &m_config.ssr_metallic_threshold, 0.0f, 1.0f);
         }
 
+        ImGui::Separator();
+        if (ImGui::Button("Export Current SSR Training Frame")) {
+            m_config.ssr_export_requested = true;
+        }
+        if (m_config.ssr_export_requested) {
+            ImGui::TextDisabled("Waiting for a valid SSR history frame...");
+        }
+        ImGui::TextDisabled("Output: <workspace>/saved/ssr_dataset");
+
         ImGui::TreePop();
     }
 

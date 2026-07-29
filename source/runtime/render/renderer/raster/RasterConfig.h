@@ -269,6 +269,7 @@ struct RasterConfig {
     float ssr_step_base                  = 0.025;
     bool          ssr_is_composite_enabled = true;
     ESsrDebugView ssr_debug_view           = ESsrDebugView::NONE;
+    bool          ssr_export_requested     = false;
 
     // MARK: Bloom
     bool bloom_enabled = true;
