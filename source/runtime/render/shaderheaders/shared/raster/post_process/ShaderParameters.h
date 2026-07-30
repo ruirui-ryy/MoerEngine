@@ -180,6 +180,43 @@ struct SsrTemporalReprojectionParam {
     uint history_valid;
 };
 
+struct SsrGroundTruthFrameData {
+    uint position_buf_hdl;
+    uint packed_normal_buf_hdl;
+    uint packed_tangent_buf_hdl;
+    uint texcoord0_buf_hdl;
+
+    uint index_buf_hdl;
+    uint primitive_buf_hdl;
+    uint material_buf_hdl;
+    uint rt_instance_buf_hdl;
+
+    uint rt_primitive_table_buf_hdl;
+    uint padding0;
+    uint padding1;
+    uint padding2;
+};
+
+struct SsrGroundTruthParam {
+    uint light_buf_hdl;
+    uint samples_this_frame;
+    uint accumulated_spp;
+    uint  reset_accumulation;
+
+    uint  force_ground_enable_ssr;
+    float roughness_threshold;
+    float metallic_threshold;
+    float preview_exposure;
+
+    float3 environment_scale;
+    uint   padding0;
+};
+
+#ifdef __cplusplus
+static_assert(sizeof(SsrGroundTruthFrameData) == 48);
+static_assert(sizeof(SsrGroundTruthParam) == 48);
+#endif
+
 struct SmaaSharedPipelineBindlessParam {
     float4x4 clip2world;
     float4x4 clip2prev_clip; // = previous_view_projection * current_inverse_view_projection

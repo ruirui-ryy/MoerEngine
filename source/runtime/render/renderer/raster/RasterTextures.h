@@ -27,29 +27,60 @@ namespace Moer::Render::Raster {
           .Usage(E_SAMPLED_COLOR | ETextureUsageFlags::UNORDERED_ACCESS))                                       \
     X(TexHandle, denoiser_output, Tex2DTag, TexConfig::Default(PF_R16G16B16A16_SFLOAT).Usage(E_SAMPLED_COLOR))  \
     X(TexHandle, upsample_output, Tex2DTag, TexConfig::Default(PF_R16G16B16A16_SFLOAT).Usage(E_SAMPLED_COLOR))  \
-    X(TexHandle, ssr_radiance, Tex2DTag, TexConfig::Default(PF_R16G16B16A16_SFLOAT).Usage(E_SAMPLED_COLOR))     \
-    X(TexHandle, ssr_hit_data, Tex2DTag, TexConfig::Default(PF_R16G16B16A16_SFLOAT).Usage(E_SAMPLED_COLOR))     \
-    X(TexHandle, ssr_lobe, Tex2DTag, TexConfig::Default(PF_R16G16B16A16_SFLOAT).Usage(E_SAMPLED_COLOR))         \
+    X(TexHandle,                                                                                                \
+      ssr_radiance,                                                                                             \
+      Tex2DTag,                                                                                                 \
+      TexConfig::Default(PF_R16G16B16A16_SFLOAT)                                                                \
+          .Usage(E_SAMPLED_COLOR | ETextureUsageFlags::TRANSFER_SRC))                                           \
+    X(TexHandle,                                                                                                \
+      ssr_hit_data,                                                                                             \
+      Tex2DTag,                                                                                                 \
+      TexConfig::Default(PF_R16G16B16A16_SFLOAT)                                                                \
+          .Usage(E_SAMPLED_COLOR | ETextureUsageFlags::TRANSFER_SRC))                                           \
+    X(TexHandle,                                                                                                \
+      ssr_lobe,                                                                                                 \
+      Tex2DTag,                                                                                                 \
+      TexConfig::Default(PF_R16G16B16A16_SFLOAT)                                                                \
+          .Usage(E_SAMPLED_COLOR | ETextureUsageFlags::TRANSFER_SRC))                                           \
+    X(TexHandle,                                                                                                \
+      ssr_ground_truth_accumulation,                                                                            \
+      Tex2DTag,                                                                                                 \
+      TexConfig::Default(PF_R32G32B32A32_SFLOAT)                                                                \
+          .Usage(ETextureUsageFlags::SAMPLED | ETextureUsageFlags::UNORDERED_ACCESS))                           \
+    X(TexHandle,                                                                                                \
+      ssr_ground_truth,                                                                                         \
+      Tex2DTag,                                                                                                 \
+      TexConfig::Default(PF_R16G16B16A16_SFLOAT)                                                                \
+          .Usage(E_SAMPLED_COLOR                                                                                \
+                 | ETextureUsageFlags::UNORDERED_ACCESS                                                         \
+                 | ETextureUsageFlags::TRANSFER_SRC))                                                           \
+    X(TexHandle,                                                                                                \
+      ssr_ground_truth_preview,                                                                                 \
+      Tex2DTag,                                                                                                 \
+      TexConfig::Default(PF_R16G16B16A16_SFLOAT)                                                                \
+          .Usage(E_SAMPLED_COLOR | ETextureUsageFlags::UNORDERED_ACCESS))                                       \
     X(TexHandle,                                                                                               \
       ssr_history_radiance_0,                                                                                  \
       Tex2DTag,                                                                                                \
       TexConfig::Default(PF_R16G16B16A16_SFLOAT)                                                              \
-          .Usage(E_SAMPLED_COLOR)                                                                              \
+          .Usage(E_SAMPLED_COLOR | ETextureUsageFlags::TRANSFER_SRC)                                          \
           .SamplerConfig(SF_LINEAR, SAM_CLAMP_TO_EDGE))                                                        \
     X(TexHandle,                                                                                               \
       ssr_history_radiance_1,                                                                                  \
       Tex2DTag,                                                                                                \
       TexConfig::Default(PF_R16G16B16A16_SFLOAT)                                                              \
-          .Usage(E_SAMPLED_COLOR)                                                                              \
+          .Usage(E_SAMPLED_COLOR | ETextureUsageFlags::TRANSFER_SRC)                                          \
           .SamplerConfig(SF_LINEAR, SAM_CLAMP_TO_EDGE))                                                        \
     X(TexHandle,                                                                                               \
       ssr_history_glossy,                                                                                      \
       Tex2DTag,                                                                                                \
-      TexConfig::Default(PF_R16G16B16A16_SFLOAT).Usage(E_SAMPLED_COLOR))                                      \
+      TexConfig::Default(PF_R16G16B16A16_SFLOAT)                                                              \
+          .Usage(E_SAMPLED_COLOR | ETextureUsageFlags::TRANSFER_SRC))                                          \
     X(TexHandle,                                                                                               \
       ssr_history_geometry,                                                                                    \
       Tex2DTag,                                                                                                \
-      TexConfig::Default(PF_R16G16B16A16_SFLOAT).Usage(E_SAMPLED_COLOR))                                      \
+      TexConfig::Default(PF_R16G16B16A16_SFLOAT)                                                              \
+          .Usage(E_SAMPLED_COLOR | ETextureUsageFlags::TRANSFER_SRC))                                          \
     X(TexHandle, ssr_output, Tex2DTag, TexConfig::Default(PF_R16G16B16A16_SFLOAT).Usage(E_SAMPLED_COLOR))       \
     X(TexHandle, aa_texture_1, Tex2DTag, TexConfig::Default(PF_R16G16B16A16_SFLOAT).Usage(E_SAMPLED_COLOR))     \
     X(TexHandle, aa_texture_2, Tex2DTag, TexConfig::Default(PF_R16G16B16A16_SFLOAT).Usage(E_SAMPLED_COLOR))     \

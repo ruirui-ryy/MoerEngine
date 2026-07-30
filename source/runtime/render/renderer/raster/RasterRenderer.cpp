@@ -16,6 +16,7 @@
 #include "ShadowDepthPass.h"
 #include "SkyboxPass.h"
 #include "SsrPass.h"
+#include "SsrGroundTruthPass.h"
 #include "TonemappingPass.h"
 #include "config/ConfigManager.h"
 #include "debug/RenderDocApi.h"
@@ -57,6 +58,7 @@ struct SsrDatasetReadback {
     std::filesystem::path output_directory;
     uint2                 resolution;
     uint64                frame_index;
+    uint                  ground_truth_spp;
     Array<SsrExportTensor> tensors;
 };
 
@@ -66,7 +68,7 @@ void QueueSsrDatasetExport(
     uint64         frame_index,
     bool           temporal_output_valid
 ) {
-    if (!config.ssr_export_requested || !temporal_output_valid) {
+    if (!config.ssr_export_requested || !temporal_output_valid || !config.ssr_gt_is_ready) {
         return;
     }
     config.ssr_export_requested = false;
@@ -74,12 +76,13 @@ void QueueSsrDatasetExport(
     auto readback = MakeShared<SsrDatasetReadback>();
     readback->resolution = context.GetResolution();
     readback->frame_index = frame_index;
+    readback->ground_truth_spp = config.ssr_gt_accumulated_spp;
     readback->output_directory =
         ConfigManager::GetInstance().GetWorkspacePath()
         / "saved"
         / "ssr_dataset"
         / std::format("frame_{:06}", frame_index);
-    readback->tensors.reserve(5);
+    readback->tensors.reserve(6);
 
     auto enqueue_texture = [&](std::string name, std::string channels_json, const TextureWithHandle& texture) {
         SsrExportTensor& tensor = readback->tensors.emplace_back();
@@ -117,6 +120,11 @@ void QueueSsrDatasetExport(
         "ssr_history_geometry",
         R"(["history_r","history_g","history_b","warp_valid"])",
         context.textures.ssr_history_geometry
+    );
+    enqueue_texture(
+        "ssr_ground_truth",
+        R"(["indirect_specular_r","indirect_specular_g","indirect_specular_b","reflection_mask"])",
+        context.textures.ssr_ground_truth
     );
 
     context.cmd_list.AddCallback([readback]() {
@@ -162,8 +170,17 @@ void QueueSsrDatasetExport(
                 << "  \"dtype\": \"float16\",\n"
                 << "  \"endianness\": \"little\",\n"
                 << "  \"color_space\": \"linear_hdr\",\n"
-                << "  \"history_source\": \"previous_raw_ssr_radiance_placeholder\",\n"
-                << "  \"ground_truth_included\": false,\n"
+                << "  \"history_source\": \"previous_raw_ssr_radiance\",\n"
+                << "  \"ground_truth_included\": true,\n"
+                << "  \"ground_truth_generator\": \"one_bounce_nee_rt_specular_reference\",\n"
+                << "  \"ground_truth_spp\": " << readback->ground_truth_spp << ",\n"
+                << "  \"ground_truth_component\": \"indirect_specular\",\n"
+                << "  \"ground_truth_denoiser\": \"none\",\n"
+                << "  \"ground_truth_complete\": true,\n"
+                << "  \"ground_truth_paper_equivalent\": false,\n"
+                << "  \"ground_truth_limitations\": "
+                   "\"one specular bounce, opaque geometry, no OptiX denoising\",\n"
+                << "  \"tone_mapping\": \"none\",\n"
                 << "  \"tensors\": [\n";
             for (size_t i = 0; i < readback->tensors.size(); i++) {
                 const SsrExportTensor& tensor = readback->tensors[i];
@@ -215,6 +232,7 @@ RasterRenderer::RasterRenderer(
     rtao_denoiser_pass           = MakeUnique<RtaoDenoiserPass>(raster_context);
     bfd_pass                     = MakeUnique<BilateralFilterDenoiserPass>(raster_context);
     ssr_pass                     = MakeUnique<SsrPass>(raster_context);
+    ssr_ground_truth_pass        = MakeUnique<SsrGroundTruthPass>(raster_context);
     cooperative_ops_pass         = MakeUnique<CooperativeOpsPass>(raster_context);
     aa_pass                      = MakeUnique<AaPass>(raster_context);
     bloom_pass                   = MakeUnique<BloomPass>(raster_context);
@@ -323,6 +341,7 @@ void RasterRenderer::UpdateGlobalLightingData(
 
 bool RasterRenderer::RunSingle(const SharedPtr<EditorConfig> editor_config, const EngineHooks& hooks) {
     auto& raster_context = *raster_context_ptr;
+    auto& raster_config  = editor_config->raster_config;
 
     LogSceneLoadStatus(*editor_config);
 
@@ -342,6 +361,7 @@ bool RasterRenderer::RunSingle(const SharedPtr<EditorConfig> editor_config, cons
         // raster_context.UploadExternalFrameBuffers(); // 窗口大小变化时，外部纹理不会变化，所以不需要上传
         raster_context.AllocateFrameBuffers();
         ssr_pass->InvalidateHistory();
+        ssr_ground_truth_pass->Invalidate(raster_config);
 
 #if WITH_CUDA
         tensor_rt_pass->RecreateResource(
@@ -400,8 +420,6 @@ bool RasterRenderer::RunSingle(const SharedPtr<EditorConfig> editor_config, cons
             gfx_queue.Sync();
         }
 
-        auto& raster_config = editor_config->raster_config;
-
         const float elapsed_time_seconds = GetElapsedTimeSeconds();
 
         ProcessSceneTestCaseRequests(editor_config->scene_test_case_config, scene, elapsed_time_seconds);
@@ -437,6 +455,9 @@ bool RasterRenderer::RunSingle(const SharedPtr<EditorConfig> editor_config, cons
             raster_context.csm_data.shadow_cache_config_snapshot_valid = false;
             raster_context.InvalidateHiZHistory();
             ssr_pass->InvalidateHistory();
+        }
+        if (scene_tick_state) {
+            ssr_ground_truth_pass->Invalidate(raster_config);
         }
 
         // others
@@ -489,6 +510,11 @@ bool RasterRenderer::RunSingle(const SharedPtr<EditorConfig> editor_config, cons
 
         // - Screen Space Reflection
         processing_image = ssr_pass->Process(raster_context, raster_config, camera, processing_image);
+        ssr_ground_truth_pass->Process(
+            raster_context,
+            raster_config,
+            camera
+        );
         QueueSsrDatasetExport(
             raster_context,
             raster_config,

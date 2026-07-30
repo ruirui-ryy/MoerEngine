@@ -556,11 +556,70 @@ void RasterUI::ShowConfig() {
         }
 
         ImGui::Separator();
-        if (ImGui::Button("Export Current SSR Training Frame")) {
+        ImGui::Text("Ground Truth Reference");
+        if (ImGui::InputInt("GT Target SPP", &m_config.ssr_gt_target_spp)) {
+            m_config.ssr_gt_accumulated_spp = 0;
+            m_config.ssr_gt_is_generating   = false;
+            m_config.ssr_gt_is_ready        = false;
+        }
+        ImGui::InputInt("GT Samples / Frame", &m_config.ssr_gt_samples_per_frame);
+        ImGui::SliderFloat(
+            "GT Preview Exposure",
+            &m_config.ssr_gt_preview_exposure,
+            1.0f,
+            128.0f
+        );
+        m_config.ssr_gt_target_spp =
+            Max(1, Min(m_config.ssr_gt_target_spp, 16384));
+        m_config.ssr_gt_samples_per_frame =
+            Max(1, Min(m_config.ssr_gt_samples_per_frame, 64));
+
+        const bool gt_aa_supported = m_config.aa_mode != EAaMode::SMAA_T2X;
+        const char* gt_button_label =
+            (m_config.ssr_gt_is_generating || m_config.ssr_gt_is_ready)
+            ? "Restart GT Accumulation"
+            : "Generate GT Reference";
+        ImGui::BeginDisabled(!gt_aa_supported);
+        if (ImGui::Button(gt_button_label)) {
+            m_config.ssr_gt_generation_requested = true;
+            m_config.ssr_export_requested        = false;
+        }
+        ImGui::EndDisabled();
+        if (!gt_aa_supported) {
+            ImGui::TextDisabled("GT accumulation requires a non-temporal AA mode.");
+        }
+        if (m_config.ssr_gt_is_generating) {
+            ImGui::SameLine();
+            if (ImGui::Button("Cancel GT")) {
+                m_config.ssr_gt_cancel_requested = true;
+            }
+        }
+
+        const float gt_progress =
+            static_cast<float>(m_config.ssr_gt_accumulated_spp)
+            / static_cast<float>(Max(m_config.ssr_gt_target_spp, 1));
+        const std::string gt_progress_text = std::format(
+            "{} / {} spp",
+            m_config.ssr_gt_accumulated_spp,
+            m_config.ssr_gt_target_spp
+        );
+        ImGui::ProgressBar(
+            Min(gt_progress, 1.0f),
+            ImVec2(-1.0f, 0.0f),
+            gt_progress_text.c_str()
+        );
+        ImGui::TextDisabled(
+            "Keep camera and scene still while accumulating. "
+            "This is a single-bounce RT reference; no OptiX denoiser."
+        );
+
+        ImGui::BeginDisabled(!m_config.ssr_gt_is_ready);
+        if (ImGui::Button("Export Current SSR Training Frame + GT")) {
             m_config.ssr_export_requested = true;
         }
+        ImGui::EndDisabled();
         if (m_config.ssr_export_requested) {
-            ImGui::TextDisabled("Waiting for a valid SSR history frame...");
+            ImGui::TextDisabled("Waiting for a valid SSR history frame and GT...");
         }
         ImGui::TextDisabled("Output: <workspace>/saved/ssr_dataset");
 
