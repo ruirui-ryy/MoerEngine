@@ -278,6 +278,16 @@ struct RasterConfig {
     int           ssr_gt_samples_per_frame    = 1;
     uint32_t      ssr_gt_accumulated_spp      = 0;
     float         ssr_gt_preview_exposure     = 32.0f;
+    bool          ssr_sequence_record_requested = false;
+    bool          ssr_sequence_stop_record_requested = false;
+    bool          ssr_sequence_capture_requested = false;
+    bool          ssr_sequence_cancel_requested = false;
+    bool          ssr_sequence_is_recording = false;
+    bool          ssr_sequence_is_capturing = false;
+    int           ssr_sequence_target_frames = 10;
+    int           ssr_sequence_record_stride = 4;
+    int           ssr_sequence_recorded_frames = 0;
+    int           ssr_sequence_capture_frame = 0;
 
     // MARK: Bloom
     bool bloom_enabled = true;

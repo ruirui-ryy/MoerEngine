@@ -557,6 +557,7 @@ void RasterUI::ShowConfig() {
 
         ImGui::Separator();
         ImGui::Text("Ground Truth Reference");
+        ImGui::BeginDisabled(m_config.ssr_sequence_is_capturing);
         if (ImGui::InputInt("GT Target SPP", &m_config.ssr_gt_target_spp)) {
             m_config.ssr_gt_accumulated_spp = 0;
             m_config.ssr_gt_is_generating   = false;
@@ -621,6 +622,91 @@ void RasterUI::ShowConfig() {
         if (m_config.ssr_export_requested) {
             ImGui::TextDisabled("Waiting for a valid SSR history frame and GT...");
         }
+        ImGui::EndDisabled();
+
+        ImGui::Separator();
+        ImGui::Text("Automatic Sequence Capture");
+        ImGui::BeginDisabled(
+            m_config.ssr_sequence_is_recording
+            || m_config.ssr_sequence_is_capturing
+        );
+        ImGui::InputInt(
+            "Sequence Frames",
+            &m_config.ssr_sequence_target_frames
+        );
+        ImGui::InputInt(
+            "Recording Stride",
+            &m_config.ssr_sequence_record_stride
+        );
+        ImGui::EndDisabled();
+        m_config.ssr_sequence_target_frames =
+            Max(1, Min(m_config.ssr_sequence_target_frames, 1000));
+        m_config.ssr_sequence_record_stride =
+            Max(1, Min(m_config.ssr_sequence_record_stride, 600));
+
+        if (!m_config.ssr_sequence_is_recording) {
+            ImGui::BeginDisabled(m_config.ssr_sequence_is_capturing);
+            if (ImGui::Button("Record Camera Sequence")) {
+                m_config.ssr_sequence_record_requested = true;
+            }
+            ImGui::EndDisabled();
+        } else {
+            if (ImGui::Button("Stop Recording")) {
+                m_config.ssr_sequence_stop_record_requested = true;
+            }
+        }
+        ImGui::SameLine();
+        ImGui::Text(
+            "%d / %d poses",
+            m_config.ssr_sequence_recorded_frames,
+            m_config.ssr_sequence_target_frames
+        );
+
+        const bool sequence_capture_supported =
+            gt_aa_supported
+            && m_config.ssr_is_ssr_enabled
+            && m_config.ssr_sequence_recorded_frames > 0
+            && !m_config.ssr_sequence_is_recording
+            && !m_config.ssr_sequence_is_capturing;
+        ImGui::BeginDisabled(!sequence_capture_supported);
+        if (ImGui::Button("Capture Recorded Sequence + GT")) {
+            m_config.ssr_sequence_capture_requested = true;
+        }
+        ImGui::EndDisabled();
+
+        if (
+            m_config.ssr_sequence_is_recording
+            || m_config.ssr_sequence_is_capturing
+        ) {
+            ImGui::SameLine();
+            if (ImGui::Button("Cancel Sequence")) {
+                m_config.ssr_sequence_cancel_requested = true;
+            }
+        }
+
+        if (m_config.ssr_sequence_is_capturing) {
+            const float sequence_progress =
+                static_cast<float>(m_config.ssr_sequence_capture_frame)
+                / static_cast<float>(Max(m_config.ssr_sequence_recorded_frames, 1));
+            const std::string sequence_progress_text = std::format(
+                "frame {} / {}, GT {} / {} spp",
+                m_config.ssr_sequence_capture_frame,
+                m_config.ssr_sequence_recorded_frames,
+                m_config.ssr_gt_accumulated_spp,
+                m_config.ssr_gt_target_spp
+            );
+            ImGui::ProgressBar(
+                Min(sequence_progress, 1.0f),
+                ImVec2(-1.0f, 0.0f),
+                sequence_progress_text.c_str()
+            );
+            ImGui::TextDisabled(
+                "Camera input is locked while recorded poses are replayed."
+            );
+        }
+        ImGui::TextDisabled(
+            "Recording starts on the first camera movement; replay generates one GT per pose."
+        );
         ImGui::TextDisabled("Output: <workspace>/saved/ssr_dataset");
 
         ImGui::TreePop();

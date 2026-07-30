@@ -17,6 +17,7 @@ class RtaoDenoiserPass;
 class BilateralFilterDenoiserPass;
 class SsrPass;
 class SsrGroundTruthPass;
+class SsrSequenceCaptureState;
 class CooperativeOpsPass;
 class AaPass;
 class BloomPass;
@@ -77,6 +78,7 @@ private:
     UniquePtr<BilateralFilterDenoiserPass> bfd_pass;
     UniquePtr<SsrPass>                     ssr_pass;
     UniquePtr<SsrGroundTruthPass>          ssr_ground_truth_pass;
+    UniquePtr<SsrSequenceCaptureState>     ssr_sequence_capture;
     UniquePtr<CooperativeOpsPass>          cooperative_ops_pass;
     UniquePtr<AaPass>                      aa_pass;
     UniquePtr<BloomPass>                   bloom_pass;

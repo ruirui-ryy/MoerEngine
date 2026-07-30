@@ -26,11 +26,12 @@
 #include "taskgraph/TaskGraph.h"
 #include "window/WindowContext.h"
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <format>
-#include <optional>
 #include <string_view>
 #include <utility>
 
@@ -48,10 +49,30 @@ float GetElapsedTimeSeconds() {
     return std::chrono::duration<float>(std::chrono::steady_clock::now() - s_start_time).count();
 }
 
+uint64 MakeSsrSequenceId() {
+    return static_cast<uint64>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()
+        ).count()
+    );
+}
+
+} // namespace
+
 struct SsrExportTensor {
     std::string name;
     std::string channels_json;
     Array<byte> data;
+};
+
+struct SsrCameraPose {
+    Vector3f position;
+    float    yaw;
+    float    pitch;
+    float    fov;
+    float    aspect_ratio;
+    float    near_clip;
+    float    far_clip;
 };
 
 struct SsrDatasetReadback {
@@ -59,74 +80,128 @@ struct SsrDatasetReadback {
     uint2                 resolution;
     uint64                frame_index;
     uint                  ground_truth_spp;
+    bool                  history_valid = false;
+    bool                  is_sequence_frame = false;
+    uint                  sequence_frame_index = 0;
+    uint                  sequence_length = 0;
+    SsrCameraPose         camera_pose{};
     Array<SsrExportTensor> tensors;
 };
 
-void QueueSsrDatasetExport(
-    RasterContext& context,
-    RasterConfig&  config,
-    uint64         frame_index,
-    bool           temporal_output_valid
-) {
-    if (!config.ssr_export_requested || !temporal_output_valid || !config.ssr_gt_is_ready) {
-        return;
-    }
-    config.ssr_export_requested = false;
+namespace {
 
-    auto readback = MakeShared<SsrDatasetReadback>();
-    readback->resolution = context.GetResolution();
-    readback->frame_index = frame_index;
-    readback->ground_truth_spp = config.ssr_gt_accumulated_spp;
-    readback->output_directory =
-        ConfigManager::GetInstance().GetWorkspacePath()
-        / "saved"
-        / "ssr_dataset"
-        / std::format("frame_{:06}", frame_index);
-    readback->tensors.reserve(6);
-
-    auto enqueue_texture = [&](std::string name, std::string channels_json, const TextureWithHandle& texture) {
-        SsrExportTensor& tensor = readback->tensors.emplace_back();
-        tensor.name = std::move(name);
-        tensor.channels_json = std::move(channels_json);
-        tensor.data.resize(texture.tex->GetMipByteSize(0));
-        context.cmd_list.CopyFrom(
-            texture.tex->GetView(),
-            std::span<byte>(tensor.data),
-            std::format("Read Back SSR Dataset {}", tensor.name)
-        );
+SsrCameraPose CaptureSsrCameraPose(const Camera& camera) {
+    return {
+        .position     = camera.GetPosition(),
+        .yaw          = camera.GetYaw(),
+        .pitch        = camera.GetPitch(),
+        .fov          = camera.GetFov(),
+        .aspect_ratio = camera.GetAspectRatio(),
+        .near_clip    = camera.GetNearClip(),
+        .far_clip     = camera.GetFarClip(),
     };
+}
 
-    enqueue_texture(
+bool SsrCameraPosesNearlyEqual(const SsrCameraPose& lhs, const SsrCameraPose& rhs) {
+    constexpr float position_epsilon = 1e-5f;
+    constexpr float angle_epsilon = 1e-4f;
+    return
+        std::abs(lhs.position.x - rhs.position.x) <= position_epsilon
+        && std::abs(lhs.position.y - rhs.position.y) <= position_epsilon
+        && std::abs(lhs.position.z - rhs.position.z) <= position_epsilon
+        && std::abs(lhs.yaw - rhs.yaw) <= angle_epsilon
+        && std::abs(lhs.pitch - rhs.pitch) <= angle_epsilon
+        && std::abs(lhs.fov - rhs.fov) <= angle_epsilon;
+}
+
+void ApplySsrCameraPose(Camera& camera, const SsrCameraPose& pose) {
+    camera.Initialize(
+        pose.position,
+        pose.yaw,
+        pose.pitch,
+        pose.fov,
+        pose.aspect_ratio,
+        pose.near_clip,
+        pose.far_clip
+    );
+}
+
+void EnqueueSsrTextureReadback(
+    RasterContext&                        context,
+    const SharedPtr<SsrDatasetReadback>& readback,
+    std::string                           name,
+    std::string                           channels_json,
+    const TextureWithHandle&              texture
+) {
+    SsrExportTensor& tensor = readback->tensors.emplace_back();
+    tensor.name = std::move(name);
+    tensor.channels_json = std::move(channels_json);
+    tensor.data.resize(texture.tex->GetMipByteSize(0));
+    context.cmd_list.CopyFrom(
+        texture.tex->GetView(),
+        std::span<byte>(tensor.data),
+        std::format("Read Back SSR Dataset {}", tensor.name)
+    );
+}
+
+void EnqueueSsrInputReadbacks(
+    RasterContext&                        context,
+    const SharedPtr<SsrDatasetReadback>& readback
+) {
+    EnqueueSsrTextureReadback(
+        context,
+        readback,
         "ssr_radiance",
         R"(["raw_reflection_r","raw_reflection_g","raw_reflection_b","hit_mask"])",
         context.textures.ssr_radiance
     );
-    enqueue_texture(
+    EnqueueSsrTextureReadback(
+        context,
+        readback,
         "ssr_hit_data",
         R"(["hit_uv_x","hit_uv_y","normalized_hit_distance","edge_factor"])",
         context.textures.ssr_hit_data
     );
-    enqueue_texture(
+    EnqueueSsrTextureReadback(
+        context,
+        readback,
         "ssr_lobe",
         R"(["major_radius","minor_radius","major_direction_x","major_direction_y"])",
         context.textures.ssr_lobe
     );
-    enqueue_texture(
+    EnqueueSsrTextureReadback(
+        context,
+        readback,
         "ssr_history_glossy",
         R"(["history_r","history_g","history_b","warp_valid"])",
         context.textures.ssr_history_glossy
     );
-    enqueue_texture(
+    EnqueueSsrTextureReadback(
+        context,
+        readback,
         "ssr_history_geometry",
         R"(["history_r","history_g","history_b","warp_valid"])",
         context.textures.ssr_history_geometry
     );
-    enqueue_texture(
+}
+
+void EnqueueSsrGroundTruthReadback(
+    RasterContext&                        context,
+    const SharedPtr<SsrDatasetReadback>& readback
+) {
+    EnqueueSsrTextureReadback(
+        context,
+        readback,
         "ssr_ground_truth",
         R"(["indirect_specular_r","indirect_specular_g","indirect_specular_b","reflection_mask"])",
         context.textures.ssr_ground_truth
     );
+}
 
+void ScheduleSsrDatasetWrite(
+    RasterContext&                        context,
+    const SharedPtr<SsrDatasetReadback>& readback
+) {
     context.cmd_list.AddCallback([readback]() {
         LambdaTask::Create([readback]() {
             std::error_code error;
@@ -166,6 +241,26 @@ void QueueSsrDatasetExport(
                 << "  \"width\": " << readback->resolution.x << ",\n"
                 << "  \"height\": " << readback->resolution.y << ",\n"
                 << "  \"frame_index\": " << readback->frame_index << ",\n"
+                << "  \"history_valid\": "
+                << (readback->history_valid ? "true" : "false") << ",\n";
+            if (readback->is_sequence_frame) {
+                metadata
+                    << "  \"sequence_frame_index\": " << readback->sequence_frame_index << ",\n"
+                    << "  \"sequence_length\": " << readback->sequence_length << ",\n"
+                    << "  \"camera\": {\n"
+                    << "    \"position\": ["
+                    << readback->camera_pose.position.x << ", "
+                    << readback->camera_pose.position.y << ", "
+                    << readback->camera_pose.position.z << "],\n"
+                    << "    \"yaw\": " << readback->camera_pose.yaw << ",\n"
+                    << "    \"pitch\": " << readback->camera_pose.pitch << ",\n"
+                    << "    \"fov\": " << readback->camera_pose.fov << ",\n"
+                    << "    \"aspect_ratio\": " << readback->camera_pose.aspect_ratio << ",\n"
+                    << "    \"near_clip\": " << readback->camera_pose.near_clip << ",\n"
+                    << "    \"far_clip\": " << readback->camera_pose.far_clip << "\n"
+                    << "  },\n";
+            }
+            metadata
                 << "  \"layout\": \"HWC\",\n"
                 << "  \"dtype\": \"float16\",\n"
                 << "  \"endianness\": \"little\",\n"
@@ -200,7 +295,125 @@ void QueueSsrDatasetExport(
     });
 }
 
+void QueueSsrDatasetExport(
+    RasterContext& context,
+    RasterConfig&  config,
+    uint64         frame_index,
+    bool           temporal_output_valid
+) {
+    if (!config.ssr_export_requested || !temporal_output_valid || !config.ssr_gt_is_ready) {
+        return;
+    }
+    config.ssr_export_requested = false;
+
+    auto readback = MakeShared<SsrDatasetReadback>();
+    readback->resolution = context.GetResolution();
+    readback->frame_index = frame_index;
+    readback->ground_truth_spp = config.ssr_gt_accumulated_spp;
+    readback->history_valid = temporal_output_valid;
+    readback->output_directory =
+        ConfigManager::GetInstance().GetWorkspacePath()
+        / "saved"
+        / "ssr_dataset"
+        / std::format("frame_{:06}", frame_index);
+    readback->tensors.reserve(6);
+
+    EnqueueSsrInputReadbacks(context, readback);
+    EnqueueSsrGroundTruthReadback(context, readback);
+    ScheduleSsrDatasetWrite(context, readback);
+}
+
+void ScheduleSsrSequenceManifestWrite(
+    RasterContext&                context,
+    std::filesystem::path         output_directory,
+    Array<SsrCameraPose>          poses,
+    uint                          ground_truth_spp,
+    uint                          recording_stride
+) {
+    context.cmd_list.AddCallback(
+        [
+            output_directory = std::move(output_directory),
+            poses = std::move(poses),
+            ground_truth_spp,
+            recording_stride
+        ]() {
+            LambdaTask::Create(
+                [
+                    output_directory,
+                    poses,
+                    ground_truth_spp,
+                    recording_stride
+                ]() {
+                    std::error_code error;
+                    std::filesystem::create_directories(output_directory, error);
+                    if (error) {
+                        LOG_ERROR(
+                            "Failed to create SSR sequence directory '{}': {}",
+                            output_directory.generic_string(),
+                            error.message()
+                        );
+                        return;
+                    }
+
+                    std::ofstream manifest(output_directory / "sequence.json");
+                    if (!manifest) {
+                        LOG_ERROR("Failed to export SSR sequence manifest.");
+                        return;
+                    }
+
+                    manifest
+                        << "{\n"
+                        << "  \"format\": \"moer_ssr_sequence_v1\",\n"
+                        << "  \"frame_count\": " << poses.size() << ",\n"
+                        << "  \"recording_stride\": " << recording_stride << ",\n"
+                        << "  \"ground_truth_spp\": " << ground_truth_spp << ",\n"
+                        << "  \"first_frame_history_valid\": false,\n"
+                        << "  \"frames\": [\n";
+                    for (size_t i = 0; i < poses.size(); ++i) {
+                        const auto& pose = poses[i];
+                        manifest
+                            << "    {\"index\":" << i
+                            << ",\"directory\":\"" << std::format("frame_{:04}", i)
+                            << "\",\"position\":["
+                            << pose.position.x << "," << pose.position.y << ","
+                            << pose.position.z << "],\"yaw\":" << pose.yaw
+                            << ",\"pitch\":" << pose.pitch << "}";
+                        manifest << (i + 1 < poses.size() ? ",\n" : "\n");
+                    }
+                    manifest << "  ]\n}\n";
+
+                    LOG_INFO(
+                        "Exported SSR sequence manifest to '{}'.",
+                        (output_directory / "sequence.json").generic_string()
+                    );
+                }
+            ).Dispatch();
+        }
+    );
+}
+
 } // namespace
+
+class SsrSequenceCaptureState {
+public:
+    enum class Phase {
+        IDLE,
+        RECORDING,
+        APPLY_POSE,
+        ACCUMULATING_GT,
+        RESTORE_CAMERA,
+    };
+
+    Phase                         phase = Phase::IDLE;
+    Array<SsrCameraPose>          poses;
+    SsrCameraPose                 recording_anchor{};
+    bool                          recording_started = false;
+    uint                          record_stride_counter = 0;
+    uint                          capture_index = 0;
+    std::filesystem::path         output_directory;
+    SsrCameraPose                 original_camera{};
+    SharedPtr<SsrDatasetReadback> current_readback;
+};
 
 RasterRenderer::RasterRenderer(
     uint2&                        _resolution,
@@ -233,6 +446,7 @@ RasterRenderer::RasterRenderer(
     bfd_pass                     = MakeUnique<BilateralFilterDenoiserPass>(raster_context);
     ssr_pass                     = MakeUnique<SsrPass>(raster_context);
     ssr_ground_truth_pass        = MakeUnique<SsrGroundTruthPass>(raster_context);
+    ssr_sequence_capture         = MakeUnique<SsrSequenceCaptureState>();
     cooperative_ops_pass         = MakeUnique<CooperativeOpsPass>(raster_context);
     aa_pass                      = MakeUnique<AaPass>(raster_context);
     bloom_pass                   = MakeUnique<BloomPass>(raster_context);
@@ -362,6 +576,9 @@ bool RasterRenderer::RunSingle(const SharedPtr<EditorConfig> editor_config, cons
         raster_context.AllocateFrameBuffers();
         ssr_pass->InvalidateHistory();
         ssr_ground_truth_pass->Invalidate(raster_config);
+        if (raster_config.ssr_sequence_is_capturing) {
+            raster_config.ssr_sequence_cancel_requested = true;
+        }
 
 #if WITH_CUDA
         tensor_rt_pass->RecreateResource(
@@ -449,6 +666,146 @@ bool RasterRenderer::RunSingle(const SharedPtr<EditorConfig> editor_config, cons
 
         camera.Tick(editor_config);
 
+        auto& sequence_capture = *ssr_sequence_capture;
+        raster_config.ssr_sequence_target_frames =
+            std::max(raster_config.ssr_sequence_target_frames, 1);
+        raster_config.ssr_sequence_record_stride =
+            std::max(raster_config.ssr_sequence_record_stride, 1);
+
+        if (raster_config.ssr_sequence_cancel_requested) {
+            raster_config.ssr_sequence_cancel_requested = false;
+            if (
+                sequence_capture.phase == SsrSequenceCaptureState::Phase::APPLY_POSE
+                || sequence_capture.phase == SsrSequenceCaptureState::Phase::ACCUMULATING_GT
+                || sequence_capture.phase == SsrSequenceCaptureState::Phase::RESTORE_CAMERA
+            ) {
+                ApplySsrCameraPose(camera, sequence_capture.original_camera);
+                ssr_ground_truth_pass->Invalidate(raster_config);
+            }
+            sequence_capture.phase = SsrSequenceCaptureState::Phase::IDLE;
+            sequence_capture.current_readback.reset();
+            raster_config.ssr_sequence_is_recording = false;
+            raster_config.ssr_sequence_is_capturing = false;
+            raster_config.ssr_gt_generation_requested = false;
+            LOG_INFO("Cancelled SSR sequence recording/capture.");
+        }
+
+        if (raster_config.ssr_sequence_record_requested) {
+            raster_config.ssr_sequence_record_requested = false;
+            sequence_capture.poses.clear();
+            sequence_capture.recording_anchor = CaptureSsrCameraPose(camera);
+            sequence_capture.recording_started = false;
+            sequence_capture.record_stride_counter = 0;
+            sequence_capture.phase = SsrSequenceCaptureState::Phase::RECORDING;
+            raster_config.ssr_sequence_recorded_frames = 0;
+            raster_config.ssr_sequence_capture_frame = 0;
+            raster_config.ssr_sequence_is_recording = true;
+            raster_config.ssr_sequence_is_capturing = false;
+            LOG_INFO(
+                "Recording {} SSR camera poses with a stride of {} render frames.",
+                raster_config.ssr_sequence_target_frames,
+                raster_config.ssr_sequence_record_stride
+            );
+        }
+
+        if (raster_config.ssr_sequence_stop_record_requested) {
+            raster_config.ssr_sequence_stop_record_requested = false;
+            if (sequence_capture.phase == SsrSequenceCaptureState::Phase::RECORDING) {
+                sequence_capture.phase = SsrSequenceCaptureState::Phase::IDLE;
+                raster_config.ssr_sequence_is_recording = false;
+            }
+        }
+
+        if (sequence_capture.phase == SsrSequenceCaptureState::Phase::RECORDING) {
+            const SsrCameraPose current_pose = CaptureSsrCameraPose(camera);
+            if (
+                !sequence_capture.recording_started
+                && !SsrCameraPosesNearlyEqual(
+                    current_pose,
+                    sequence_capture.recording_anchor
+                )
+            ) {
+                sequence_capture.recording_started = true;
+                sequence_capture.record_stride_counter = 0;
+            }
+            if (
+                sequence_capture.recording_started
+                && sequence_capture.record_stride_counter == 0
+            ) {
+                sequence_capture.poses.push_back(current_pose);
+                raster_config.ssr_sequence_recorded_frames =
+                    static_cast<int>(sequence_capture.poses.size());
+            }
+            if (sequence_capture.recording_started) {
+                sequence_capture.record_stride_counter =
+                    (sequence_capture.record_stride_counter + 1)
+                    % static_cast<uint>(raster_config.ssr_sequence_record_stride);
+            }
+            if (
+                sequence_capture.poses.size()
+                >= static_cast<size_t>(raster_config.ssr_sequence_target_frames)
+            ) {
+                sequence_capture.phase = SsrSequenceCaptureState::Phase::IDLE;
+                raster_config.ssr_sequence_is_recording = false;
+                LOG_INFO("Finished recording {} SSR camera poses.", sequence_capture.poses.size());
+            }
+        }
+
+        if (raster_config.ssr_sequence_capture_requested) {
+            raster_config.ssr_sequence_capture_requested = false;
+            const bool can_capture =
+                !sequence_capture.poses.empty()
+                && raster_config.ssr_is_ssr_enabled
+                && raster_config.aa_mode != EAaMode::SMAA_T2X;
+            if (!can_capture) {
+                LOG_WARNING(
+                    "Cannot capture SSR sequence: record at least one pose, enable SSR, "
+                    "and select a non-temporal AA mode."
+                );
+            } else {
+                sequence_capture.original_camera = CaptureSsrCameraPose(camera);
+                sequence_capture.capture_index = 0;
+                sequence_capture.output_directory =
+                    ConfigManager::GetInstance().GetWorkspacePath()
+                    / "saved"
+                    / "ssr_dataset"
+                    / std::format("sequence_{:013}", MakeSsrSequenceId());
+                sequence_capture.current_readback.reset();
+                sequence_capture.phase = SsrSequenceCaptureState::Phase::APPLY_POSE;
+                raster_config.ssr_sequence_capture_frame = 0;
+                raster_config.ssr_sequence_is_recording = false;
+                raster_config.ssr_sequence_is_capturing = true;
+                raster_config.ssr_export_requested = false;
+                LOG_INFO(
+                    "Capturing {}-frame SSR sequence to '{}'.",
+                    sequence_capture.poses.size(),
+                    sequence_capture.output_directory.generic_string()
+                );
+            }
+        }
+
+        if (sequence_capture.phase == SsrSequenceCaptureState::Phase::RESTORE_CAMERA) {
+            ApplySsrCameraPose(camera, sequence_capture.original_camera);
+            sequence_capture.phase = SsrSequenceCaptureState::Phase::IDLE;
+            raster_config.ssr_sequence_is_capturing = false;
+        } else if (
+            sequence_capture.phase == SsrSequenceCaptureState::Phase::APPLY_POSE
+            || sequence_capture.phase == SsrSequenceCaptureState::Phase::ACCUMULATING_GT
+        ) {
+            ApplySsrCameraPose(
+                camera,
+                sequence_capture.poses[sequence_capture.capture_index]
+            );
+            if (sequence_capture.phase == SsrSequenceCaptureState::Phase::APPLY_POSE) {
+                if (sequence_capture.capture_index == 0) {
+                    ssr_pass->InvalidateHistory();
+                }
+                ssr_ground_truth_pass->Invalidate(raster_config);
+                raster_config.ssr_gt_generation_requested = true;
+                raster_config.ssr_gt_cancel_requested = false;
+            }
+        }
+
         raster_context.Update(camera.GetDeltaTime());
 
         if (scene_tick_state.updated_transform) {
@@ -458,6 +815,17 @@ bool RasterRenderer::RunSingle(const SharedPtr<EditorConfig> editor_config, cons
         }
         if (scene_tick_state) {
             ssr_ground_truth_pass->Invalidate(raster_config);
+            if (raster_config.ssr_sequence_is_capturing) {
+                ApplySsrCameraPose(camera, sequence_capture.original_camera);
+                sequence_capture.phase = SsrSequenceCaptureState::Phase::IDLE;
+                sequence_capture.current_readback.reset();
+                raster_config.ssr_sequence_is_capturing = false;
+                raster_config.ssr_gt_generation_requested = false;
+                LOG_WARNING(
+                    "Cancelled SSR sequence capture because the scene changed. "
+                    "Sequence capture requires static scene geometry and lighting."
+                );
+            }
         }
 
         // others
@@ -515,6 +883,73 @@ bool RasterRenderer::RunSingle(const SharedPtr<EditorConfig> editor_config, cons
             raster_config,
             camera
         );
+
+        if (sequence_capture.phase == SsrSequenceCaptureState::Phase::APPLY_POSE) {
+            auto readback = MakeShared<SsrDatasetReadback>();
+            readback->resolution = raster_context.GetResolution();
+            readback->frame_index = time;
+            readback->history_valid = ssr_pass->HasValidTemporalOutput();
+            readback->is_sequence_frame = true;
+            readback->sequence_frame_index = sequence_capture.capture_index;
+            readback->sequence_length = static_cast<uint>(sequence_capture.poses.size());
+            readback->camera_pose =
+                sequence_capture.poses[sequence_capture.capture_index];
+            readback->output_directory =
+                sequence_capture.output_directory
+                / std::format("frame_{:04}", sequence_capture.capture_index);
+            readback->tensors.reserve(6);
+            EnqueueSsrInputReadbacks(raster_context, readback);
+            // The first five tensors are copied now, while GT may take many later
+            // render frames. Retain their destination storage until this submit
+            // completes even if the user cancels the sequence in the meantime.
+            raster_context.cmd_list.AddCallback([readback]() {
+                (void)readback;
+            });
+            sequence_capture.current_readback = std::move(readback);
+            sequence_capture.phase =
+                SsrSequenceCaptureState::Phase::ACCUMULATING_GT;
+        }
+
+        if (
+            sequence_capture.phase == SsrSequenceCaptureState::Phase::ACCUMULATING_GT
+            && raster_config.ssr_gt_is_ready
+        ) {
+            auto readback = sequence_capture.current_readback;
+            readback->ground_truth_spp = raster_config.ssr_gt_accumulated_spp;
+            EnqueueSsrGroundTruthReadback(raster_context, readback);
+            ScheduleSsrDatasetWrite(raster_context, readback);
+
+            LOG_INFO(
+                "Queued SSR sequence frame {}/{} at {} spp.",
+                sequence_capture.capture_index + 1,
+                sequence_capture.poses.size(),
+                readback->ground_truth_spp
+            );
+
+            sequence_capture.current_readback.reset();
+            ++sequence_capture.capture_index;
+            raster_config.ssr_sequence_capture_frame =
+                static_cast<int>(sequence_capture.capture_index);
+            if (sequence_capture.capture_index >= sequence_capture.poses.size()) {
+                ScheduleSsrSequenceManifestWrite(
+                    raster_context,
+                    sequence_capture.output_directory,
+                    sequence_capture.poses,
+                    readback->ground_truth_spp,
+                    static_cast<uint>(raster_config.ssr_sequence_record_stride)
+                );
+                sequence_capture.phase =
+                    SsrSequenceCaptureState::Phase::RESTORE_CAMERA;
+                LOG_INFO(
+                    "Finished queuing SSR sequence capture to '{}'.",
+                    sequence_capture.output_directory.generic_string()
+                );
+            } else {
+                sequence_capture.phase =
+                    SsrSequenceCaptureState::Phase::APPLY_POSE;
+            }
+        }
+
         QueueSsrDatasetExport(
             raster_context,
             raster_config,
