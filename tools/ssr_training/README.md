@@ -101,8 +101,47 @@ Later frames contain history reprojected from the preceding recorded pose.
 Scene geometry and lighting must remain static during replay; changing the
 scene or resizing the window cancels the capture.
 
-`SsrFrameDataset` discovers sequence frame directories recursively, so the
-sequence root or the whole `ssr_dataset` directory can be passed as its root.
+Each new sequence frame also contains:
+
+- `ssr_reprojection_glossy.bin`: previous UV XY, glossy validity, reserved;
+- `ssr_reprojection_geometry.bin`: previous UV XY, geometry validity, reserved.
+
+`SsrSequenceDataset` reads these mappings and returns contiguous recurrent
+clips. Every frame in a clip uses the same mask-rich crop. Full-frame previous
+UVs are converted to crop-local PyTorch grids; mappings that point outside the
+crop are invalidated.
+
+```python
+from tools.ssr_training import SsrSequenceDataset
+
+dataset = SsrSequenceDataset(
+    "target/bin/Debug/saved/ssr_dataset",
+    clip_length=10,
+    crop_size=256,
+    minimum_mask_fraction=0.01,
+    seed=7,
+)
+clip = dataset[0]
+```
+
+Returned tensors:
+
+- `current`: `[T,9,H,W]`, current noisy RGB plus six auxiliary features;
+- `target`: `[T,3,H,W]`;
+- `mask`: `[T,1,H,W]`;
+- `glossy_grid`, `geometry_grid`: `[T,H,W,2]` for
+  `torch.nn.functional.grid_sample(..., align_corners=False)`;
+- `glossy_valid`, `geometry_valid`: `[T,1,H,W]`.
+
+At recurrent step `t`, warp the previous network prediction with both grids,
+apply the corresponding validity masks, and concatenate the resulting six
+history channels with `current[t]`. This reconstructs the paper's 15-channel
+input without treating the exported raw-history colors as network feedback.
+`build_recurrent_input()` implements this operation with
+`grid_sample(..., align_corners=False)`.
+
+`SsrFrameDataset` still discovers frame directories recursively and remains
+available for independent-frame baseline experiments.
 
 ## Masked loss
 

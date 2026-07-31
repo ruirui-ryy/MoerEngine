@@ -66,7 +66,9 @@ public:
                 {},
                 {RHIColorAttachmentInfo::Preset(context.textures.ssr_history_glossy.tex->GetFormat()),
                  RHIColorAttachmentInfo::Preset(context.textures.ssr_history_geometry.tex->GetFormat()),
-                 RHIColorAttachmentInfo::Preset(context.textures.ssr_history_radiance_0.tex->GetFormat())}
+                 RHIColorAttachmentInfo::Preset(context.textures.ssr_history_radiance_0.tex->GetFormat()),
+                 RHIColorAttachmentInfo::Preset(context.textures.ssr_reprojection_glossy.tex->GetFormat()),
+                 RHIColorAttachmentInfo::Preset(context.textures.ssr_reprojection_geometry.tex->GetFormat())}
             );
 
             ssr_temporal_pipeline =
@@ -191,7 +193,9 @@ private:
                 std::move(RasterTool::GetFullScreenDrawDatas()),
                 ColorAttachment(context.textures.ssr_history_glossy.tex),
                 ColorAttachment(context.textures.ssr_history_geometry.tex),
-                ColorAttachment(history_write.tex)
+                ColorAttachment(history_write.tex),
+                ColorAttachment(context.textures.ssr_reprojection_glossy.tex),
+                ColorAttachment(context.textures.ssr_reprojection_geometry.tex)
             );
 
         previous_view_projection = camera.GetViewProjectionMatrix();

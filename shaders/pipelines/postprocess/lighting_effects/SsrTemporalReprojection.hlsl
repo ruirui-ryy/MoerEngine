@@ -8,9 +8,11 @@ BINDLESS_BINDINGS(3, 2, 4, 5)
 [[vk::push_constant]] ConstantBuffer<Moer::SsrTemporalReprojectionParam> param;
 
 struct SsrTemporalOutput {
-    float4 glossy_history   : SV_Target0;
-    float4 geometry_history : SV_Target1;
-    float4 history_write    : SV_Target2;
+    float4 glossy_history        : SV_Target0;
+    float4 geometry_history      : SV_Target1;
+    float4 history_write         : SV_Target2;
+    float4 glossy_reprojection   : SV_Target3;
+    float4 geometry_reprojection : SV_Target4;
 };
 
 bool is_finite_float2(float2 value) {
@@ -58,6 +60,8 @@ SsrTemporalOutput main(float2 uv : TEXCOORD0) {
     SsrTemporalOutput output;
     output.glossy_history = float4(0.0, 0.0, 0.0, 0.0);
     output.geometry_history = float4(0.0, 0.0, 0.0, 0.0);
+    output.glossy_reprojection = float4(0.0, 0.0, 0.0, 0.0);
+    output.geometry_reprojection = float4(0.0, 0.0, 0.0, 0.0);
 
     float4 current_radiance =
         TextureHandle(param.current_radiance_tex).Sample2D<float4>(uv);
@@ -102,6 +106,8 @@ SsrTemporalOutput main(float2 uv : TEXCOORD0) {
     if (project_to_previous_uv(primary_position, previous_geometry_uv)) {
         output.geometry_history =
             sample_reprojected_history(previous_geometry_uv);
+        output.geometry_reprojection =
+            float4(previous_geometry_uv, 1.0, 0.0);
     }
 
     // Glossy reprojection requires a valid secondary hit. Reflecting the
@@ -144,6 +150,8 @@ SsrTemporalOutput main(float2 uv : TEXCOORD0) {
     if (project_to_previous_uv(virtual_position, previous_glossy_uv)) {
         output.glossy_history =
             sample_reprojected_history(previous_glossy_uv);
+        output.glossy_reprojection =
+            float4(previous_glossy_uv, 1.0, 0.0);
     }
     return output;
 }

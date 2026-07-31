@@ -183,6 +183,20 @@ void EnqueueSsrInputReadbacks(
         R"(["history_r","history_g","history_b","warp_valid"])",
         context.textures.ssr_history_geometry
     );
+    EnqueueSsrTextureReadback(
+        context,
+        readback,
+        "ssr_reprojection_glossy",
+        R"(["previous_uv_x","previous_uv_y","warp_valid","reserved"])",
+        context.textures.ssr_reprojection_glossy
+    );
+    EnqueueSsrTextureReadback(
+        context,
+        readback,
+        "ssr_reprojection_geometry",
+        R"(["previous_uv_x","previous_uv_y","warp_valid","reserved"])",
+        context.textures.ssr_reprojection_geometry
+    );
 }
 
 void EnqueueSsrGroundTruthReadback(
@@ -316,7 +330,7 @@ void QueueSsrDatasetExport(
         / "saved"
         / "ssr_dataset"
         / std::format("frame_{:06}", frame_index);
-    readback->tensors.reserve(6);
+    readback->tensors.reserve(8);
 
     EnqueueSsrInputReadbacks(context, readback);
     EnqueueSsrGroundTruthReadback(context, readback);
@@ -897,9 +911,9 @@ bool RasterRenderer::RunSingle(const SharedPtr<EditorConfig> editor_config, cons
             readback->output_directory =
                 sequence_capture.output_directory
                 / std::format("frame_{:04}", sequence_capture.capture_index);
-            readback->tensors.reserve(6);
+            readback->tensors.reserve(8);
             EnqueueSsrInputReadbacks(raster_context, readback);
-            // The first five tensors are copied now, while GT may take many later
+            // The SSR inputs and reprojection maps are copied now, while GT may take many later
             // render frames. Retain their destination storage until this submit
             // completes even if the user cancels the sequence in the meantime.
             raster_context.cmd_list.AddCallback([readback]() {

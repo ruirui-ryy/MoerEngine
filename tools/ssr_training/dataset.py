@@ -59,6 +59,8 @@ TARGET_CHANNEL_NAMES = (
     "ground_truth_b",
 )
 
+CURRENT_FEATURE_CHANNEL_NAMES = INPUT_CHANNEL_NAMES[:9]
+
 REQUIRED_TENSORS = (
     "ssr_radiance",
     "ssr_hit_data",
@@ -66,6 +68,11 @@ REQUIRED_TENSORS = (
     "ssr_history_glossy",
     "ssr_history_geometry",
     "ssr_ground_truth",
+)
+
+REPROJECTION_TENSORS = (
+    "ssr_reprojection_glossy",
+    "ssr_reprojection_geometry",
 )
 
 
@@ -113,6 +120,79 @@ class SsrTrainingSample:
             raise ValueError("Reflection mask must contain only 0 or 1")
 
 
+@dataclass(frozen=True)
+class SsrTrainingSequence:
+    """One recurrent clip with crop-adjusted previous-frame sampling grids."""
+
+    current: np.ndarray
+    target: np.ndarray
+    mask: np.ndarray
+    glossy_grid: np.ndarray
+    geometry_grid: np.ndarray
+    glossy_valid: np.ndarray
+    geometry_valid: np.ndarray
+    frame_directories: tuple[Path, ...]
+    sequence_directory: Path
+    crop_origin: tuple[int, int]
+
+    def validate(self) -> None:
+        if self.current.ndim != 4:
+            raise ValueError(f"Expected current [T,C,H,W], got {self.current.shape}")
+        frame_count, channel_count, height, width = self.current.shape
+        if channel_count != len(CURRENT_FEATURE_CHANNEL_NAMES):
+            raise ValueError(
+                f"Expected {len(CURRENT_FEATURE_CHANNEL_NAMES)} current channels, "
+                f"got {channel_count}"
+            )
+        expected_shapes = {
+            "target": (frame_count, 3, height, width),
+            "mask": (frame_count, 1, height, width),
+            "glossy_grid": (frame_count, height, width, 2),
+            "geometry_grid": (frame_count, height, width, 2),
+            "glossy_valid": (frame_count, 1, height, width),
+            "geometry_valid": (frame_count, 1, height, width),
+        }
+        for name, expected_shape in expected_shapes.items():
+            value = getattr(self, name)
+            if value.shape != expected_shape:
+                raise ValueError(
+                    f"Expected {name} shape {expected_shape}, got {value.shape}"
+                )
+        for name in (
+            "current",
+            "target",
+            "mask",
+            "glossy_grid",
+            "geometry_grid",
+            "glossy_valid",
+            "geometry_valid",
+        ):
+            value = getattr(self, name)
+            if value.dtype != np.float32:
+                raise ValueError(f"{name} must be float32, got {value.dtype}")
+            if not np.isfinite(value).all():
+                invalid_count = int(value.size - np.isfinite(value).sum())
+                raise ValueError(f"{name} contains {invalid_count} NaN/Inf values")
+        for name in ("mask", "glossy_valid", "geometry_valid"):
+            value = getattr(self, name)
+            if np.any((value != 0.0) & (value != 1.0)):
+                raise ValueError(f"{name} must contain only 0 or 1")
+        if np.count_nonzero(self.glossy_valid[0]) != 0:
+            raise ValueError("The first local clip frame must have invalid glossy history")
+        if np.count_nonzero(self.geometry_valid[0]) != 0:
+            raise ValueError("The first local clip frame must have invalid geometry history")
+        for grid_name, valid_name in (
+            ("glossy_grid", "glossy_valid"),
+            ("geometry_grid", "geometry_valid"),
+        ):
+            grid = getattr(self, grid_name)
+            valid = getattr(self, valid_name).transpose(0, 2, 3, 1) > 0.5
+            if np.any(np.abs(grid[valid.repeat(2, axis=3)]) > 1.0001):
+                raise ValueError(f"{grid_name} contains an out-of-range valid sample")
+        if len(self.frame_directories) != frame_count:
+            raise ValueError("Frame directory count does not match tensor length")
+
+
 def reinhard(hdr: np.ndarray) -> np.ndarray:
     """Apply a finite, non-negative Reinhard transform in float32."""
 
@@ -135,6 +215,21 @@ def discover_frame_directories(root: str | Path) -> list[Path]:
     return sorted(
         path.parent
         for path in root_path.rglob("metadata.json")
+        if path.parent.is_dir()
+    )
+
+
+def discover_sequence_directories(root: str | Path) -> list[Path]:
+    """Find directories containing a sequence.json manifest."""
+
+    root_path = Path(root)
+    if (root_path / "sequence.json").is_file():
+        return [root_path]
+    if not root_path.is_dir():
+        raise FileNotFoundError(f"SSR dataset directory does not exist: {root_path}")
+    return sorted(
+        path.parent
+        for path in root_path.rglob("sequence.json")
         if path.parent.is_dir()
     )
 
@@ -195,6 +290,58 @@ def _load_exported_tensor(
     if not np.isfinite(value).all():
         invalid_count = int(value.size - np.isfinite(value).sum())
         raise ValueError(f"{tensor_path.name} contains {invalid_count} NaN/Inf values")
+    return value
+
+
+def _open_exported_tensor(
+    frame_directory: Path,
+    metadata: dict[str, Any],
+    entry: dict[str, Any],
+) -> np.memmap:
+    height = int(metadata["height"])
+    width = int(metadata["width"])
+    channel_count = len(entry.get("channels", []))
+    if channel_count == 0:
+        raise ValueError(f"Tensor {entry['name']!r} has no channel declaration")
+
+    tensor_path = frame_directory / entry["file"]
+    if not tensor_path.is_file():
+        raise FileNotFoundError(f"Missing SSR tensor: {tensor_path}")
+    expected_bytes = height * width * channel_count * np.dtype("<f2").itemsize
+    actual_bytes = tensor_path.stat().st_size
+    if actual_bytes != expected_bytes:
+        raise ValueError(
+            f"{tensor_path.name} contains {actual_bytes} bytes; "
+            f"expected {expected_bytes} for [{height},{width},{channel_count}]"
+        )
+    return np.memmap(
+        tensor_path,
+        mode="r",
+        dtype="<f2",
+        shape=(height, width, channel_count),
+    )
+
+
+def _load_exported_tensor_region(
+    frame_directory: Path,
+    metadata: dict[str, Any],
+    entry: dict[str, Any],
+    crop_origin: tuple[int, int],
+    crop_size: tuple[int, int],
+) -> np.ndarray:
+    top, left = crop_origin
+    crop_height, crop_width = crop_size
+    tensor = _open_exported_tensor(frame_directory, metadata, entry)
+    value = np.asarray(
+        tensor[top : top + crop_height, left : left + crop_width],
+        dtype=np.float32,
+    )
+    value = np.ascontiguousarray(value)
+    if not np.isfinite(value).all():
+        invalid_count = int(value.size - np.isfinite(value).sum())
+        raise ValueError(
+            f"{entry['file']} crop contains {invalid_count} NaN/Inf values"
+        )
     return value
 
 
@@ -349,11 +496,7 @@ def load_training_sample(
 
 
 class SsrFrameDataset(TorchDataset):
-    """PyTorch-compatible dataset for independent SSR frames.
-
-    This class is intentionally frame-based. A later recurrent dataset should
-    group continuous 10-frame clips and feed back previous network outputs.
-    """
+    """PyTorch-compatible dataset for independent SSR baseline frames."""
 
     def __init__(
         self,
@@ -393,3 +536,527 @@ class SsrFrameDataset(TorchDataset):
             "mask": torch.from_numpy(sample.mask),
             "frame_directory": str(sample.frame_directory),
         }
+
+
+@dataclass(frozen=True)
+class _SequenceClip:
+    sequence_directory: Path
+    frame_directories: tuple[Path, ...]
+    start_frame: int
+
+
+def _load_sequence_frame_directories(sequence_directory: Path) -> tuple[Path, ...]:
+    manifest_path = sequence_directory / "sequence.json"
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"Missing sequence manifest: {manifest_path}")
+    with manifest_path.open("r", encoding="utf-8") as stream:
+        manifest = json.load(stream)
+
+    if manifest.get("format") != "moer_ssr_sequence_v1":
+        raise ValueError(
+            f"Unsupported SSR sequence format in {manifest_path}: "
+            f"{manifest.get('format')!r}"
+        )
+    frame_entries = manifest.get("frames")
+    if not isinstance(frame_entries, list) or not frame_entries:
+        raise ValueError(f"Sequence contains no frames: {manifest_path}")
+    frame_entries = sorted(frame_entries, key=lambda entry: int(entry["index"]))
+    expected_indices = list(range(len(frame_entries)))
+    actual_indices = [int(entry["index"]) for entry in frame_entries]
+    if actual_indices != expected_indices:
+        raise ValueError(
+            f"Sequence frame indices must be contiguous from zero, got {actual_indices}"
+        )
+    declared_count = int(manifest.get("frame_count", len(frame_entries)))
+    if declared_count != len(frame_entries):
+        raise ValueError(
+            f"sequence.json declares {declared_count} frames but lists "
+            f"{len(frame_entries)}"
+        )
+
+    directories = tuple(
+        sequence_directory / str(entry["directory"])
+        for entry in frame_entries
+    )
+    missing = [path for path in directories if not (path / "metadata.json").is_file()]
+    if missing:
+        raise FileNotFoundError(
+            "Sequence frame metadata is missing: "
+            + ", ".join(str(path) for path in missing)
+        )
+    return directories
+
+
+def _normalize_crop_size(
+    crop_size: int | tuple[int, int] | None,
+    frame_size: tuple[int, int],
+) -> tuple[int, int]:
+    height, width = frame_size
+    if crop_size is None:
+        return height, width
+    if isinstance(crop_size, int):
+        result = crop_size, crop_size
+    else:
+        result = int(crop_size[0]), int(crop_size[1])
+    if result[0] <= 0 or result[1] <= 0:
+        raise ValueError(f"Crop size must be positive, got {result}")
+    if result[0] > height or result[1] > width:
+        raise ValueError(f"Crop {result} does not fit frame {(height, width)}")
+    return result
+
+
+def _random_origin_containing_pixel(
+    y: int,
+    x: int,
+    frame_size: tuple[int, int],
+    crop_size: tuple[int, int],
+    rng: np.random.Generator,
+) -> tuple[int, int]:
+    height, width = frame_size
+    crop_height, crop_width = crop_size
+    minimum_top = max(0, y - crop_height + 1)
+    maximum_top = min(y, height - crop_height)
+    minimum_left = max(0, x - crop_width + 1)
+    maximum_left = min(x, width - crop_width)
+    top = int(rng.integers(minimum_top, maximum_top + 1))
+    left = int(rng.integers(minimum_left, maximum_left + 1))
+    return top, left
+
+
+def _choose_sequence_crop_origin(
+    ground_truth_masks: Sequence[np.ndarray],
+    frame_size: tuple[int, int],
+    crop_size: tuple[int, int],
+    rng: np.random.Generator,
+    minimum_mask_fraction: float,
+    attempts: int,
+) -> tuple[int, int]:
+    height, width = frame_size
+    crop_height, crop_width = crop_size
+    if crop_size == frame_size:
+        return 0, 0
+
+    reflective_indices = [
+        np.flatnonzero(np.asarray(mask) > 0.5)
+        for mask in ground_truth_masks
+    ]
+    nonempty_indices = [indices for indices in reflective_indices if indices.size]
+    best_origin: tuple[int, int] | None = None
+    best_fraction = -1.0
+    for _ in range(max(attempts, 1)):
+        if not nonempty_indices:
+            top = int(rng.integers(0, height - crop_height + 1))
+            left = int(rng.integers(0, width - crop_width + 1))
+            candidate = top, left
+        else:
+            indices = nonempty_indices[int(rng.integers(0, len(nonempty_indices)))]
+            flat_index = int(indices[int(rng.integers(0, indices.size))])
+            selected_pixel = divmod(flat_index, width)
+            candidate = _random_origin_containing_pixel(
+                selected_pixel[0],
+                selected_pixel[1],
+                frame_size,
+                crop_size,
+                rng,
+            )
+
+        top, left = candidate
+        average_fraction = float(
+            np.mean(
+                [
+                    np.mean(
+                        mask[
+                            top : top + crop_height,
+                            left : left + crop_width,
+                        ]
+                        > 0.5
+                    )
+                    for mask in ground_truth_masks
+                ]
+            )
+        )
+        if average_fraction > best_fraction:
+            best_fraction = average_fraction
+            best_origin = candidate
+        if average_fraction >= minimum_mask_fraction:
+            return candidate
+
+    if best_origin is None:
+        raise RuntimeError("Failed to select an SSR sequence crop")
+    return best_origin
+
+
+def _crop_reprojection_grid(
+    reprojection: np.ndarray,
+    metadata_history_valid: bool,
+    full_size: tuple[int, int],
+    crop_origin: tuple[int, int],
+    crop_size: tuple[int, int],
+) -> tuple[np.ndarray, np.ndarray]:
+    full_height, full_width = full_size
+    top, left = crop_origin
+    crop_height, crop_width = crop_size
+
+    crop_uv = np.empty((*reprojection.shape[:2], 2), dtype=np.float32)
+    crop_uv[..., 0] = (
+        reprojection[..., 0] * float(full_width) - float(left)
+    ) / float(crop_width)
+    crop_uv[..., 1] = (
+        reprojection[..., 1] * float(full_height) - float(top)
+    ) / float(crop_height)
+
+    valid = (
+        (reprojection[..., 2:3] > 0.5)
+        & metadata_history_valid
+        & (crop_uv[..., 0:1] >= 0.0)
+        & (crop_uv[..., 0:1] <= 1.0)
+        & (crop_uv[..., 1:2] >= 0.0)
+        & (crop_uv[..., 1:2] <= 1.0)
+    )
+    # With align_corners=False, texture UV maps directly to PyTorch's
+    # normalized grid through grid = uv * 2 - 1. Invalid samples use 2,
+    # which is outside the image and therefore produces zero padding.
+    grid = crop_uv * 2.0 - 1.0
+    grid = np.where(valid, grid, 2.0).astype(np.float32, copy=False)
+    valid_chw = np.ascontiguousarray(
+        valid.transpose(2, 0, 1),
+        dtype=np.float32,
+    )
+    return np.ascontiguousarray(grid), valid_chw
+
+
+def load_training_sequence(
+    frame_directories: Sequence[str | Path],
+    *,
+    sequence_directory: str | Path,
+    crop_size: int | tuple[int, int] | None = 256,
+    crop_origin: tuple[int, int] | None = None,
+    apply_reinhard: bool = True,
+    minimum_mask_fraction: float = 0.01,
+    crop_attempts: int = 32,
+    rng: np.random.Generator | None = None,
+) -> SsrTrainingSequence:
+    """Load a recurrent clip using one spatial crop for every frame.
+
+    Reprojection maps are converted from full-frame [0,1] texture UVs to
+    crop-local PyTorch grids in [-1,1]. Samples whose previous UV falls
+    outside the crop are marked invalid because that history is unavailable
+    to a cropped recurrent prediction.
+    """
+
+    frames = tuple(Path(path) for path in frame_directories)
+    if not frames:
+        raise ValueError("A training sequence must contain at least one frame")
+    generator = rng if rng is not None else np.random.default_rng()
+
+    frame_metadata: list[dict[str, Any]] = []
+    frame_entries: list[dict[str, dict[str, Any]]] = []
+    sequence_indices: list[int] = []
+    for frame_directory in frames:
+        metadata = _load_metadata(frame_directory)
+        entries = _tensor_entries(metadata)
+        missing_reprojections = sorted(set(REPROJECTION_TENSORS) - set(entries))
+        if missing_reprojections:
+            raise ValueError(
+                f"{frame_directory} is missing recurrent reprojection tensors: "
+                + ", ".join(missing_reprojections)
+            )
+        sequence_indices.append(
+            int(metadata.get("sequence_frame_index", len(sequence_indices)))
+        )
+        frame_metadata.append(metadata)
+        frame_entries.append(entries)
+    expected_indices = list(
+        range(sequence_indices[0], sequence_indices[0] + len(sequence_indices))
+    )
+    if sequence_indices != expected_indices:
+        raise ValueError(
+            f"Clip frame indices must be contiguous, got {sequence_indices}"
+        )
+
+    full_size = (
+        int(frame_metadata[0]["height"]),
+        int(frame_metadata[0]["width"]),
+    )
+    if any(
+        (int(metadata["height"]), int(metadata["width"])) != full_size
+        for metadata in frame_metadata
+    ):
+        raise ValueError("Every frame in an SSR sequence must have the same size")
+    selected_crop_size = _normalize_crop_size(crop_size, full_size)
+
+    ground_truth_maps = [
+        _open_exported_tensor(
+            frame_directory,
+            metadata,
+            entries["ssr_ground_truth"],
+        )
+        for frame_directory, metadata, entries in zip(
+            frames,
+            frame_metadata,
+            frame_entries,
+        )
+    ]
+    ground_truth_masks = [value[..., 3] for value in ground_truth_maps]
+    if crop_origin is None:
+        selected_crop_origin = _choose_sequence_crop_origin(
+            ground_truth_masks,
+            full_size,
+            selected_crop_size,
+            generator,
+            minimum_mask_fraction,
+            crop_attempts,
+        )
+    else:
+        selected_crop_origin = int(crop_origin[0]), int(crop_origin[1])
+        top, left = selected_crop_origin
+        crop_height, crop_width = selected_crop_size
+        if (
+            top < 0
+            or left < 0
+            or top + crop_height > full_size[0]
+            or left + crop_width > full_size[1]
+        ):
+            raise ValueError(
+                f"Crop origin {selected_crop_origin} with size "
+                f"{selected_crop_size} does not fit frame {full_size}"
+            )
+
+    current_frames: list[np.ndarray] = []
+    target_frames: list[np.ndarray] = []
+    mask_frames: list[np.ndarray] = []
+    glossy_grids: list[np.ndarray] = []
+    geometry_grids: list[np.ndarray] = []
+    glossy_valids: list[np.ndarray] = []
+    geometry_valids: list[np.ndarray] = []
+
+    for clip_frame_index, (frame_directory, metadata, entries) in enumerate(
+        zip(frames, frame_metadata, frame_entries)
+    ):
+        tensors = {
+            name: _load_exported_tensor_region(
+                frame_directory,
+                metadata,
+                entries[name],
+                selected_crop_origin,
+                selected_crop_size,
+            )
+            for name in (
+                "ssr_radiance",
+                "ssr_hit_data",
+                "ssr_lobe",
+                "ssr_ground_truth",
+                *REPROJECTION_TENSORS,
+            )
+        }
+        radiance = tensors["ssr_radiance"]
+        hit_data = tensors["ssr_hit_data"]
+        lobe = tensors["ssr_lobe"]
+        ground_truth = tensors["ssr_ground_truth"]
+
+        noisy_rgb = radiance[..., :3] * (radiance[..., 3:4] > 0.5)
+        target_rgb = ground_truth[..., :3]
+        if _should_tone_map(metadata, apply_reinhard):
+            noisy_rgb = reinhard(noisy_rgb)
+            target_rgb = reinhard(target_rgb)
+        current_hwc = np.concatenate(
+            (
+                noisy_rgb,
+                lobe[..., :4],
+                hit_data[..., 3:4],
+                hit_data[..., 2:3],
+            ),
+            axis=-1,
+        )
+        current_frames.append(
+            np.ascontiguousarray(current_hwc.transpose(2, 0, 1), dtype=np.float32)
+        )
+        target_frames.append(
+            np.ascontiguousarray(target_rgb.transpose(2, 0, 1), dtype=np.float32)
+        )
+        mask_frames.append(
+            np.ascontiguousarray(
+                (ground_truth[..., 3:4] > 0.5).transpose(2, 0, 1),
+                dtype=np.float32,
+            )
+        )
+
+        # A randomly selected clip has no prediction preceding its local frame
+        # zero, even when that frame was not the start of the exported sequence.
+        declared_history_valid = (
+            clip_frame_index > 0
+            and bool(metadata.get("history_valid", False))
+        )
+        glossy_grid, glossy_valid = _crop_reprojection_grid(
+            tensors["ssr_reprojection_glossy"],
+            declared_history_valid,
+            full_size,
+            selected_crop_origin,
+            selected_crop_size,
+        )
+        geometry_grid, geometry_valid = _crop_reprojection_grid(
+            tensors["ssr_reprojection_geometry"],
+            declared_history_valid,
+            full_size,
+            selected_crop_origin,
+            selected_crop_size,
+        )
+        glossy_grids.append(glossy_grid)
+        geometry_grids.append(geometry_grid)
+        glossy_valids.append(glossy_valid)
+        geometry_valids.append(geometry_valid)
+
+    sequence = SsrTrainingSequence(
+        current=np.ascontiguousarray(np.stack(current_frames)),
+        target=np.ascontiguousarray(np.stack(target_frames)),
+        mask=np.ascontiguousarray(np.stack(mask_frames)),
+        glossy_grid=np.ascontiguousarray(np.stack(glossy_grids)),
+        geometry_grid=np.ascontiguousarray(np.stack(geometry_grids)),
+        glossy_valid=np.ascontiguousarray(np.stack(glossy_valids)),
+        geometry_valid=np.ascontiguousarray(np.stack(geometry_valids)),
+        frame_directories=frames,
+        sequence_directory=Path(sequence_directory),
+        crop_origin=selected_crop_origin,
+    )
+    sequence.validate()
+    return sequence
+
+
+class SsrSequenceDataset(TorchDataset):
+    """Dataset of contiguous clips for recurrent neural SSR training.
+
+    Each item contains nine current-frame channels plus two sampling grids.
+    The training loop should warp the previous network output with both grids,
+    mask each result with its validity tensor, and concatenate the resulting
+    six history channels with ``current`` to form the paper's 15-channel input.
+    """
+
+    def __init__(
+        self,
+        sequence_directories: str | Path | Sequence[str | Path],
+        *,
+        clip_length: int | None = 10,
+        clip_stride: int = 1,
+        crop_size: int | tuple[int, int] | None = 256,
+        apply_reinhard: bool = True,
+        minimum_mask_fraction: float = 0.01,
+        crop_attempts: int = 32,
+        seed: int | None = None,
+    ) -> None:
+        if torch is None:
+            raise RuntimeError("PyTorch is required to use SsrSequenceDataset")
+        if clip_length is not None and clip_length <= 0:
+            raise ValueError("clip_length must be positive or None")
+        if clip_stride <= 0:
+            raise ValueError("clip_stride must be positive")
+        if not 0.0 <= minimum_mask_fraction <= 1.0:
+            raise ValueError("minimum_mask_fraction must be in [0,1]")
+
+        if isinstance(sequence_directories, (str, Path)):
+            directories = discover_sequence_directories(sequence_directories)
+        else:
+            directories = [Path(path) for path in sequence_directories]
+        if not directories:
+            raise ValueError("No SSR sequence directories were found")
+
+        self.clips: list[_SequenceClip] = []
+        for sequence_directory in directories:
+            frames = _load_sequence_frame_directories(sequence_directory)
+            selected_length = len(frames) if clip_length is None else clip_length
+            if len(frames) < selected_length:
+                continue
+            for start in range(0, len(frames) - selected_length + 1, clip_stride):
+                self.clips.append(
+                    _SequenceClip(
+                        sequence_directory=sequence_directory,
+                        frame_directories=frames[start : start + selected_length],
+                        start_frame=start,
+                    )
+                )
+        if not self.clips:
+            raise ValueError(
+                "No sequence is long enough for the requested clip length "
+                f"{clip_length}"
+            )
+
+        self.crop_size = crop_size
+        self.apply_reinhard = apply_reinhard
+        self.minimum_mask_fraction = minimum_mask_fraction
+        self.crop_attempts = crop_attempts
+        self.rng = np.random.default_rng(seed)
+
+    def __len__(self) -> int:
+        return len(self.clips)
+
+    def __getitem__(self, index: int) -> dict[str, Any]:
+        clip = self.clips[index]
+        sequence = load_training_sequence(
+            clip.frame_directories,
+            sequence_directory=clip.sequence_directory,
+            crop_size=self.crop_size,
+            apply_reinhard=self.apply_reinhard,
+            minimum_mask_fraction=self.minimum_mask_fraction,
+            crop_attempts=self.crop_attempts,
+            rng=self.rng,
+        )
+        return {
+            "current": torch.from_numpy(sequence.current),
+            "target": torch.from_numpy(sequence.target),
+            "mask": torch.from_numpy(sequence.mask),
+            "glossy_grid": torch.from_numpy(sequence.glossy_grid),
+            "geometry_grid": torch.from_numpy(sequence.geometry_grid),
+            "glossy_valid": torch.from_numpy(sequence.glossy_valid),
+            "geometry_valid": torch.from_numpy(sequence.geometry_valid),
+            "sequence_directory": str(sequence.sequence_directory),
+            "frame_directories": [
+                str(path) for path in sequence.frame_directories
+            ],
+            "start_frame": clip.start_frame,
+            "crop_origin": sequence.crop_origin,
+        }
+
+
+def build_recurrent_input(
+    current: Any,
+    previous_prediction: Any,
+    glossy_grid: Any,
+    geometry_grid: Any,
+    glossy_valid: Any,
+    geometry_valid: Any,
+) -> Any:
+    """Build one 15-channel recurrent input from a previous prediction.
+
+    Tensors are expected to include a batch dimension. Sampling uses zero
+    padding and ``align_corners=False``, matching the crop-local grid
+    conversion performed by :class:`SsrSequenceDataset`.
+    """
+
+    if torch is None:
+        raise RuntimeError("PyTorch is required to build recurrent inputs")
+    import torch.nn.functional as functional
+
+    if current.ndim != 4 or current.shape[1] != len(CURRENT_FEATURE_CHANNEL_NAMES):
+        raise ValueError(
+            f"Expected current [B,{len(CURRENT_FEATURE_CHANNEL_NAMES)},H,W], "
+            f"got {tuple(current.shape)}"
+        )
+    if previous_prediction.ndim != 4 or previous_prediction.shape[1] != 3:
+        raise ValueError(
+            "Expected previous_prediction [B,3,H,W], "
+            f"got {tuple(previous_prediction.shape)}"
+        )
+    glossy_history = functional.grid_sample(
+        previous_prediction,
+        glossy_grid,
+        mode="bilinear",
+        padding_mode="zeros",
+        align_corners=False,
+    ) * glossy_valid
+    geometry_history = functional.grid_sample(
+        previous_prediction,
+        geometry_grid,
+        mode="bilinear",
+        padding_mode="zeros",
+        align_corners=False,
+    ) * geometry_valid
+    return torch.cat((current, glossy_history, geometry_history), dim=1)
