@@ -60,11 +60,14 @@ public:
         );
     }
 
-    void Process(
-        RasterContext& context,
-        RasterConfig&  config,
-        const Camera&  camera
-    ) {
+    void Process(RasterContext& context, RasterConfig& config, const Camera& camera) {
+        if (!config.ssr_is_ssr_enabled) {
+            config.ssr_gt_generation_requested = false;
+            config.ssr_gt_cancel_requested     = false;
+            Invalidate(config);
+            return;
+        }
+
         if (config.ssr_gt_cancel_requested) {
             config.ssr_gt_cancel_requested = false;
             Invalidate(config);

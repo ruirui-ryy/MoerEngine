@@ -143,11 +143,30 @@ input without treating the exported raw-history colors as network feedback.
 `SsrFrameDataset` still discovers frame directories recursively and remains
 available for independent-frame baseline experiments.
 
-## Masked loss
+## Masked losses
 
 `losses.py` provides `masked_l1_loss()` and `MaskedL1Loss`. The loss averages
 absolute RGB error only over pixels selected by the ground-truth reflection
 mask. An empty-mask crop returns a differentiable zero instead of NaN.
+
+It also provides `temporal_smape_loss()` and `TemporalSmapeLoss` for recurrent
+clips in `[B,T,C,H,W]` layout. The loss compares adjacent-frame prediction
+deltas against adjacent-frame GT deltas using symmetric percentage error. A
+pixel contributes only when both frames belong to the reflection mask. The
+default denominator epsilon is `0.001`.
+
+The paper spatial objective is implemented by `PaperSpatialLoss`:
+
+```text
+spatial = 0.9 * masked_MS-SSIM + 0.1 * masked_VGG19
+```
+
+MS-SSIM uses five scales, an `11x11` Gaussian window, and the standard
+`[0.0448, 0.2856, 0.3001, 0.2363, 0.1333]` scale weights. VGG perceptual loss
+uses frozen official ImageNet VGG19 features from `relu1_2`, `relu2_2`,
+`relu3_4`, and `relu4_4`. The paper does not specify its exact VGG layers, so
+these commonly used layers are an explicit implementation choice. No
+`torchvision` installation is required.
 
 ## Single-frame overfit
 
@@ -179,3 +198,68 @@ python tools/ssr_training/train_overfit.py `
 Pass `--random-crops` to train on different mask-rich crops from the same frame.
 That tests more of one frame, but it is still not a substitute for a diverse,
 sequence-based training dataset.
+
+## Recurrent sequence overfit
+
+`train_sequence_overfit.py` verifies the complete recurrent feedback loop on
+one exported sequence. The local first frame starts with zero history. Every
+later frame warps the preceding network prediction using both reprojection
+grids. The prediction is not detached, so the sequence loss backpropagates
+through the complete clip.
+
+The default command selects the newest sequence containing reprojection maps,
+uses all of its frames, and optimizes:
+
+```text
+spatial = 0.9 * masked_MS-SSIM + 0.1 * masked_VGG19
+total   = 0.9 * spatial + 0.1 * temporal_SMAPE
+```
+
+Both `0.9 / 0.1` pairs and the temporal epsilon match the paper. On first use,
+the official VGG19 checkpoint is cached under `target/ssr_training_weights`.
+Use `--vgg-weights PATH` to load an existing torchvision-compatible checkpoint
+instead.
+
+```powershell
+python tools/ssr_training/train_sequence_overfit.py
+```
+
+To test a specific three-frame sequence:
+
+```powershell
+python tools/ssr_training/train_sequence_overfit.py `
+    target/bin/Debug/saved/ssr_dataset/sequence_1785467344629 `
+    --steps 1000 `
+    --crop-size 256 `
+    --base-channels 16 `
+    --spatial-loss paper `
+    --ms-ssim-weight 0.9 `
+    --vgg-weight 0.1 `
+    --spatial-weight 0.9 `
+    --temporal-weight 0.1 `
+    --temporal-epsilon 0.001 `
+    --device cuda
+```
+
+For a fast pipeline or gradient check without VGG19, select the previous
+masked-L1 proxy:
+
+```powershell
+python tools/ssr_training/train_sequence_overfit.py `
+    SEQUENCE_DIRECTORY `
+    --spatial-loss l1
+```
+
+For a longer exported sequence, select a contiguous 10-frame clip with
+`--clip-length 10 --clip-index N`. The output directory contains:
+
+- `baseline_unet_sequence_overfit.pt`;
+- `training_log.json` with total and per-frame losses;
+- `preview_initial/frame_NNNN.png`;
+- `preview_final/frame_NNNN.png`.
+
+Each frame preview includes noisy SSR, both dynamically generated feedback
+images, GT, prediction, masked prediction, absolute error, and reflection
+mask. This trains the baseline shared U-Net with the paper's reconstruction
+losses. The dual-stream teacher model and knowledge-distillation loss remain
+separate subsequent stages.

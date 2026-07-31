@@ -680,19 +680,26 @@ bool RasterRenderer::RunSingle(const SharedPtr<EditorConfig> editor_config, cons
 
         camera.Tick(editor_config);
 
-        auto& sequence_capture = *ssr_sequence_capture;
-        raster_config.ssr_sequence_target_frames =
-            std::max(raster_config.ssr_sequence_target_frames, 1);
-        raster_config.ssr_sequence_record_stride =
-            std::max(raster_config.ssr_sequence_record_stride, 1);
+        auto& sequence_capture                   = *ssr_sequence_capture;
+        raster_config.ssr_sequence_target_frames = std::max(raster_config.ssr_sequence_target_frames, 1);
+        raster_config.ssr_sequence_record_stride = std::max(raster_config.ssr_sequence_record_stride, 1);
+
+        if (!raster_config.ssr_is_ssr_enabled) {
+            raster_config.ssr_sequence_record_requested      = false;
+            raster_config.ssr_sequence_stop_record_requested = false;
+            raster_config.ssr_sequence_capture_requested     = false;
+            raster_config.ssr_export_requested               = false;
+            if (sequence_capture.phase != SsrSequenceCaptureState::Phase::IDLE ||
+                raster_config.ssr_sequence_is_recording || raster_config.ssr_sequence_is_capturing) {
+                raster_config.ssr_sequence_cancel_requested = true;
+            }
+        }
 
         if (raster_config.ssr_sequence_cancel_requested) {
             raster_config.ssr_sequence_cancel_requested = false;
-            if (
-                sequence_capture.phase == SsrSequenceCaptureState::Phase::APPLY_POSE
-                || sequence_capture.phase == SsrSequenceCaptureState::Phase::ACCUMULATING_GT
-                || sequence_capture.phase == SsrSequenceCaptureState::Phase::RESTORE_CAMERA
-            ) {
+            if (sequence_capture.phase == SsrSequenceCaptureState::Phase::APPLY_POSE ||
+                sequence_capture.phase == SsrSequenceCaptureState::Phase::ACCUMULATING_GT ||
+                sequence_capture.phase == SsrSequenceCaptureState::Phase::RESTORE_CAMERA) {
                 ApplySsrCameraPose(camera, sequence_capture.original_camera);
                 ssr_ground_truth_pass->Invalidate(raster_config);
             }
