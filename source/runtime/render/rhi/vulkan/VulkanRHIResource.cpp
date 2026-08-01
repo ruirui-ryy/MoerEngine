@@ -1696,7 +1696,13 @@ VkAccessFlags2 VulkanEnumTranslator::METoVkAccessFlags2(ERHIAccessFlags _flags) 
         uint mip_width  = std::max(1u, GetWidth() >> _mip_level);
         uint mip_height = std::max(1u, GetHeight() >> _mip_level);
         uint mip_depth  = std::max(1u, GetDepth() >> _mip_level);
-        return mip_width * mip_height * mip_depth * g_platform_pixel_formats[uint(GetFormat())].stride;
+        if (IsPixelFormatBC(GetFormat())) {
+            return static_cast<uint>(
+                GetSizeFromImageFormat(GetFormat(), uint3(mip_width, mip_height, mip_depth))
+            );
+        }
+        return mip_width * mip_height * mip_depth *
+               g_platform_pixel_formats[uint(GetFormat())].stride;
     }
 
     VulkanBuffer::~VulkanBuffer() {

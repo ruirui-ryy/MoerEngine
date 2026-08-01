@@ -8,6 +8,7 @@
 #include <cassert>
 #include <dds.hpp>
 #include <gl_format.h>
+#include <limits>
 #include <numeric>
 #include <stb/stb_image_resize2.h>
 
@@ -388,19 +389,44 @@ ImageReadDesc ImageIO::ReadFromFile(
     } else if (path_str.ends_with("dds")) {
         dds::Image image;
         auto       result = dds::readFile(path_str, &image);
-        assert(result == dds::Success);
+        if (result != dds::Success) {
+            LOG_ERROR("Failed to load DDS texture '{}': error {}", path_str, static_cast<int>(result));
+            return desc;
+        }
         desc.width         = image.width;
         desc.height        = image.height;
         desc.format        = ConvertFormatFromDxgiFormat(image.format, image.supportsAlpha);
-        desc.layers        = image.depth;
+        desc.layers        = image.arraySize;
         desc.mips          = image.numMips;
-        desc.data_size     = image.data.size();
+
+        // dds::Image::data contains the complete file, including the 128-byte legacy DDS header
+        // (and, when present, the 20-byte DX10 header). The mipmap spans point at pixel blocks only.
+        uint64 dds_pixel_data_size = 0;
+        for (const auto mipmap : image.mipmaps) {
+            dds_pixel_data_size += mipmap.size_bytes();
+        }
+        if (dds_pixel_data_size > std::numeric_limits<uint32>::max()) {
+            LOG_ERROR("DDS texture '{}' is too large: {} bytes", path_str, dds_pixel_data_size);
+            return desc;
+        }
+
+        desc.data_size     = static_cast<uint32>(dds_pixel_data_size);
         desc.data          = new uint8[desc.data_size];
         desc.data_callback = [](void* _ptr) {
             delete[] static_cast<uint8*>(_ptr);
         };
-        memcpy(desc.data, image.data.data(), desc.data_size);
-        Generatemipmaps(desc, _is_generate_mipmaps);
+
+        auto* dst = static_cast<uint8*>(desc.data);
+        for (const auto mipmap : image.mipmaps) {
+            memcpy(dst, mipmap.data(), mipmap.size_bytes());
+            dst += mipmap.size_bytes();
+        }
+
+        // Generatemipmaps operates on uncompressed RGBA pixels. Running it on a one-level BC DDS
+        // truncates the compressed block (for example, a 1x1 BC5 mip is 16 bytes, not 4 bytes).
+        if (!Render::IsPixelFormatBC(desc.format)) {
+            Generatemipmaps(desc, _is_generate_mipmaps);
+        }
     } else {
         LOG_ERROR("Unsupported image format");
         throw std::runtime_error("Unsupported image format");

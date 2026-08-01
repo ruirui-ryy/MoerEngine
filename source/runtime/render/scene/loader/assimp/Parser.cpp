@@ -480,7 +480,8 @@ bool Parser::LoadSceneFromFile(ecs::LogicalScene& out_logical_scene, const std::
 
             // assert
             assert(
-                image_desc.channel == Render::GetChannelFromPixelFormat(image_desc.format) &&
+                (Render::IsPixelFormatBC(image_desc.format) ||
+                 image_desc.channel == Render::GetChannelFromPixelFormat(image_desc.format)) &&
                 "Image channel does not match its format."
             );
         };
@@ -663,8 +664,34 @@ bool Parser::LoadSceneFromFile(ecs::LogicalScene& out_logical_scene, const std::
                 );
 
                 out_mat.metallic_roughness_map_entt = tex_map[texture_path.C_Str()];
+                out_mat.texture_packing = EMaterialTexturePacking::OCCLUSION_ROUGH_METAL_RGB;
+                out_mat.metallic_factor  = 1.0f;
+                out_mat.roughness_factor = 1.0f;
                 mat_ss << "\t\tLinked Texture: " << texture_path.C_Str() << " for type metallic roughness map"
                        << "\n";
+                return;
+            }
+
+            // Amazon Lumberyard Bistro FBX exposes R=AO, G=roughness, B=metalness as a
+            // legacy specular texture. Limit the fallback to its documented filename convention.
+            if (mat->GetTexture(aiTextureType_SPECULAR, 0, &texture_path) == AI_SUCCESS) {
+                std::string lower_path = texture_path.C_Str();
+                std::transform(lower_path.begin(), lower_path.end(), lower_path.begin(), ::tolower);
+                if (lower_path.ends_with("_specular.dds")) {
+                    assert(
+                        tex_map.contains(texture_path.C_Str()) &&
+                        "Texture is needed, but hasn't loaded. Perhaps internal code error"
+                    );
+
+                    const entt::entity packed_texture = tex_map[texture_path.C_Str()];
+                    out_mat.metallic_roughness_map_entt = packed_texture;
+                    out_mat.ao_map_entt                 = packed_texture;
+                    out_mat.texture_packing = EMaterialTexturePacking::OCCLUSION_ROUGH_METAL_RGB;
+                    out_mat.metallic_factor  = 1.0f;
+                    out_mat.roughness_factor = 1.0f;
+                    mat_ss << "\t\tLinked Bistro packed texture: " << texture_path.C_Str()
+                           << " for AO/roughness/metalness\n";
+                }
             }
         };
 

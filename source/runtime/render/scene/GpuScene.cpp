@@ -125,15 +125,40 @@ GpuScene::GpuScene(CpuScene& cpu_scene, BindlessArrayRef bindless_array) :
                 c_texture.array_layer_count
             );
 
-            // 2. Copy Data
-            uint64 offset = 0;
-            for (uint i = 0; i < c_texture.mip_level_count * c_texture.array_layer_count; i++) {
-                uint mip_level_byte_size = tex_with_hdl.tex->GetMipByteSize(i);
-                m_pending_cmd_lists.copy_queue_cmd_list.CopyFrom(
-                    std::span<byte>((byte*)c_texture.data.data() + offset, mip_level_byte_size),
-                    tex_with_hdl.tex->GetView(i, 1)
+            // 2. Copy Data. Texture data is stored array-layer-major, with a complete mip chain
+            // for each layer. GetMipByteSize() takes a mip index, not a flattened subresource index.
+            uint64 bytes_per_layer = 0;
+            for (uint mip_level = 0; mip_level < c_texture.mip_level_count; ++mip_level) {
+                bytes_per_layer += tex_with_hdl.tex->GetMipByteSize(mip_level);
+            }
+
+            const uint64 expected_byte_size = bytes_per_layer * c_texture.array_layer_count;
+            if (expected_byte_size != c_texture.data.size()) {
+                LOG_ERROR(
+                    "Texture '{}' data size mismatch: expected {} bytes for {} mip(s) and {} "
+                    "array layer(s), but loaded {} bytes",
+                    texture_name,
+                    expected_byte_size,
+                    c_texture.mip_level_count,
+                    c_texture.array_layer_count,
+                    c_texture.data.size()
                 );
-                offset += mip_level_byte_size;
+                return;
+            }
+
+            uint64 offset = 0;
+            for (uint array_layer = 0; array_layer < c_texture.array_layer_count; ++array_layer) {
+                for (uint mip_level = 0; mip_level < c_texture.mip_level_count; ++mip_level) {
+                    const uint mip_level_byte_size = tex_with_hdl.tex->GetMipByteSize(mip_level);
+                    auto* mip_data = const_cast<byte*>(
+                        reinterpret_cast<const byte*>(c_texture.data.data() + offset)
+                    );
+                    m_pending_cmd_lists.copy_queue_cmd_list.CopyFrom(
+                        std::span<byte>(mip_data, mip_level_byte_size),
+                        tex_with_hdl.tex->GetView(mip_level, 1).Slice(array_layer)
+                    );
+                    offset += mip_level_byte_size;
+                }
             }
 
             // 3. Get Bindless Handle

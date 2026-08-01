@@ -23,7 +23,11 @@ T SampleTextureAndApplyFactor(int bindless_handle, float2 uv, T factor, T missin
 
 float3 GetNormalFromNormalMap(int normal_map, float2 uv, float3 normal, float3 tangent) {
   if (normal_map >= 0) {
-    float3 normal_in_tbn = normalize((TextureHandle(normal_map).Sample2D<float3>(uv) * 2.0) - 1.0); // Mipmap采样后的法线需要normalize
+    // Bistro normal maps use BC5 and store tangent-space X/Y only. Missing BC5 channels
+    // sample as zero, so decoding sampled RGB directly would produce Z=-1 and flip the normal.
+    float2 normal_xy = TextureHandle(normal_map).Sample2D<float2>(uv) * 2.0 - 1.0;
+    float  normal_z  = sqrt(saturate(1.0 - dot(normal_xy, normal_xy)));
+    float3 normal_in_tbn = normalize(float3(normal_xy, normal_z));
     float3 bitangent = cross(normal, tangent);
     float3x3 tbn = float3x3(tangent, bitangent, normal);
     return normalize(mul(normal_in_tbn, tbn)); // TBN变换不保证长度不变，所以需要normalize

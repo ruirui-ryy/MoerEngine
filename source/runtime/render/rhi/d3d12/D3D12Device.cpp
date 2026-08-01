@@ -2326,6 +2326,11 @@ uint D3D12Texture::GetMipByteSize(uint _mip_level) const {
     uint mip_width  = std::max(1u, GetWidth() >> _mip_level);
     uint mip_height = std::max(1u, GetHeight() >> _mip_level);
     uint mip_depth  = std::max(1u, GetDepth() >> _mip_level);
+    if (IsPixelFormatBC(GetFormat())) {
+        return static_cast<uint>(
+            GetSizeFromImageFormat(GetFormat(), uint3(mip_width, mip_height, mip_depth))
+        );
+    }
     return mip_width * mip_height * mip_depth *
            D3D12_PROPERTY_LAYOUT_FORMAT_TABLE::GetBitsPerUnit(
                D3D12EnumTranslation::METoDxFormat(GetFormat())

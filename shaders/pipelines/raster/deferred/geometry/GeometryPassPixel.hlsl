@@ -104,13 +104,29 @@ PsOutput main(VsOutput input) : SV_TARGET {
         mat.albedo_factor.xyz,
         MISSING_TEXTURE_COLOR
     );
-    float2 metallic_roughness = SampleTextureAndApplyFactor(
-        mat.metallic_roughness_map_hdl,
-        input.texcoord0,
-        float2(mat.metallic_factor, mat.roughness_factor),
-        float2(mat.metallic_factor, mat.roughness_factor)
-    );
-    float material_ao = SampleTextureAndApplyFactor(mat.ao_map_hdl, input.texcoord0, 1.0, 1.0);
+    float2 metallic_roughness;
+    float material_ao;
+    if (mat.texture_packing == Moer::EMaterialTexturePacking::OCCLUSION_ROUGH_METAL_RGB) {
+        float3 packed_material = SampleTextureAndApplyFactor(
+            mat.metallic_roughness_map_hdl,
+            input.texcoord0,
+            float3(1.0, 1.0, 1.0),
+            float3(1.0, 1.0, 1.0)
+        );
+        metallic_roughness = float2(
+            packed_material.b * mat.metallic_factor,
+            packed_material.g * mat.roughness_factor
+        );
+        material_ao = SampleTextureAndApplyFactor(mat.ao_map_hdl, input.texcoord0, 1.0, 1.0);
+    } else {
+        metallic_roughness = SampleTextureAndApplyFactor(
+            mat.metallic_roughness_map_hdl,
+            input.texcoord0,
+            float2(mat.metallic_factor, mat.roughness_factor),
+            float2(mat.metallic_factor, mat.roughness_factor)
+        );
+        material_ao = SampleTextureAndApplyFactor(mat.ao_map_hdl, input.texcoord0, 1.0, 1.0);
+    }
     float3 shading_normal = GetNormalFromNormalMap(
         mat.normal_map_hdl,
         input.texcoord0,

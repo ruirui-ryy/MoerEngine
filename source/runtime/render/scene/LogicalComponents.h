@@ -188,6 +188,8 @@ struct CMaterial {
     float  metallic_factor  = 0.f;
     float  roughness_factor = 1.f;
 
+    EMaterialTexturePacking texture_packing = EMaterialTexturePacking::METAL_ROUGH_RG;
+
     EAlphaMode alpha_mode   = EAlphaMode::Opaque;
     float      alpha_cutoff = 0.5f;
 };

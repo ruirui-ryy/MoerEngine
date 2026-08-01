@@ -18,5 +18,7 @@ EnumParam(ERtaoSampleMode, UNIFORM, COSINE_WEIGHTED);
 EnumParam(EShadowMapMode, NONE, POINT_CUBE, CSM, CSM_AUTO);
 // Used for glTF material alpha mode (gltf..Parser.cpp)
 EnumParam(EAlphaMode, Opaque, Mask, Blend);
+// Channel layout used by the material's packed metallic/roughness/AO textures.
+EnumParam(EMaterialTexturePacking, METAL_ROUGH_RG, OCCLUSION_ROUGH_METAL_RGB);
 EnumParam(ELightType, None, Directional, Point, Spot, Ambient, Environment);
 } // namespace Moer

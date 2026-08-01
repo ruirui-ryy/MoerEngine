@@ -150,6 +150,7 @@ struct GMaterial {
 
     uint  alpha_mode;
     float alpha_cutoff;
+    uint  texture_packing; // EMaterialTexturePacking
 };
 
 // MARK: End

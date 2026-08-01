@@ -13,7 +13,7 @@ namespace Moer {
 
 namespace {
 
-constexpr uint32 k_logical_scene_payload_version = 5; // v5: parent_group_id in ClusterGroupInfo
+constexpr uint32 k_logical_scene_payload_version = 7; // v7: DDS payload excludes file headers
 constexpr uint64 k_null_entity_id                = std::numeric_limits<uint64>::max();
 
 enum ESceneCacheComponentFlag : uint64 {
@@ -393,6 +393,7 @@ bool WriteMaterial(
            WriteEntityRef(writer, entity_to_local_id, material.metallic_roughness_map_entt) &&
            WriteRawValue(writer, material.albedo_factor) && WriteRawValue(writer, material.emissive_factor) &&
            writer.WritePod(material.metallic_factor) && writer.WritePod(material.roughness_factor) &&
+           writer.WritePod(material.texture_packing) &&
            writer.WritePod(material.alpha_mode) && writer.WritePod(material.alpha_cutoff);
 }
 
@@ -410,6 +411,7 @@ bool ReadMaterial(
            ReadRawValue(reader, out_material.albedo_factor) &&
            ReadRawValue(reader, out_material.emissive_factor) &&
            reader.ReadPod(out_material.metallic_factor) && reader.ReadPod(out_material.roughness_factor) &&
+           reader.ReadPod(out_material.texture_packing) &&
            reader.ReadPod(out_material.alpha_mode) && reader.ReadPod(out_material.alpha_cutoff);
 }
 

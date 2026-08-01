@@ -64,6 +64,7 @@ static GMaterial BuildGMaterialFromComponent(const ecs::CMaterial& c_material) {
     g_material.emissive_factor  = c_material.emissive_factor;
     g_material.metallic_factor  = c_material.metallic_factor;
     g_material.roughness_factor = c_material.roughness_factor;
+    g_material.texture_packing  = static_cast<uint>(c_material.texture_packing);
 
     g_material.alpha_mode   = static_cast<uint8>(c_material.alpha_mode);
     g_material.alpha_cutoff = c_material.alpha_cutoff;
@@ -315,6 +316,7 @@ void CpuScene::UpdateMaterials() {
         g_material.emissive_factor  = c_material.emissive_factor;
         g_material.metallic_factor  = c_material.metallic_factor;
         g_material.roughness_factor = c_material.roughness_factor;
+        g_material.texture_packing  = static_cast<uint>(c_material.texture_packing);
         g_material.alpha_mode       = static_cast<uint8>(c_material.alpha_mode);
         g_material.alpha_cutoff     = c_material.alpha_cutoff;
 
