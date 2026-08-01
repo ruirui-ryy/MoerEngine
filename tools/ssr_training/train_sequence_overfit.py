@@ -28,7 +28,7 @@ try:
         discover_sequence_directories,
     )
     from .losses import MaskedL1Loss, PaperSpatialLoss, TemporalSmapeLoss
-    from .model import create_baseline_unet
+    from .model import create_baseline_unet, create_teacher_unet
 except ImportError:
     from dataset import (  # type: ignore[no-redef]
         INPUT_CHANNEL_NAMES,
@@ -41,7 +41,10 @@ except ImportError:
         PaperSpatialLoss,
         TemporalSmapeLoss,
     )
-    from model import create_baseline_unet  # type: ignore[no-redef]
+    from model import (  # type: ignore[no-redef]
+        create_baseline_unet,
+        create_teacher_unet,
+    )
 
 
 DEFAULT_DATASET_ROOT = Path("target/bin/Debug/saved/ssr_dataset")
@@ -132,10 +135,28 @@ def _unroll_sequence(
     current = sample["current"]
     target = sample["target"]
     mask = sample["mask"]
-    frame_count, _, height, width = current.shape
+    if current.ndim == 4:
+        current = current.unsqueeze(0)
+        target = target.unsqueeze(0)
+        mask = mask.unsqueeze(0)
+        glossy_grid = sample["glossy_grid"].unsqueeze(0)
+        geometry_grid = sample["geometry_grid"].unsqueeze(0)
+        glossy_valid = sample["glossy_valid"].unsqueeze(0)
+        geometry_valid = sample["geometry_valid"].unsqueeze(0)
+    elif current.ndim == 5:
+        glossy_grid = sample["glossy_grid"]
+        geometry_grid = sample["geometry_grid"]
+        glossy_valid = sample["glossy_valid"]
+        geometry_valid = sample["geometry_valid"]
+    else:
+        raise ValueError(
+            "Sequence current tensor must use [T,C,H,W] or [B,T,C,H,W], "
+            f"got {tuple(current.shape)}"
+        )
+    batch_size, frame_count, _, height, width = current.shape
 
     previous_prediction = torch.zeros(
-        (1, 3, height, width),
+        (batch_size, 3, height, width),
         dtype=current.dtype,
         device=current.device,
     )
@@ -146,16 +167,16 @@ def _unroll_sequence(
     frame_vgg_losses: list[torch.Tensor] = []
     for frame_index in range(frame_count):
         recurrent_input = build_recurrent_input(
-            current[frame_index : frame_index + 1],
+            current[:, frame_index],
             previous_prediction,
-            sample["glossy_grid"][frame_index : frame_index + 1],
-            sample["geometry_grid"][frame_index : frame_index + 1],
-            sample["glossy_valid"][frame_index : frame_index + 1],
-            sample["geometry_valid"][frame_index : frame_index + 1],
+            glossy_grid[:, frame_index],
+            geometry_grid[:, frame_index],
+            glossy_valid[:, frame_index],
+            geometry_valid[:, frame_index],
         )
         prediction = model(recurrent_input)
-        frame_target = target[frame_index : frame_index + 1]
-        frame_mask = mask[frame_index : frame_index + 1]
+        frame_target = target[:, frame_index]
+        frame_mask = mask[:, frame_index]
         if isinstance(spatial_loss_function, PaperSpatialLoss):
             frame_loss, frame_ms_ssim, frame_vgg = (
                 spatial_loss_function.components(
@@ -184,14 +205,11 @@ def _unroll_sequence(
     spatial_loss = torch.stack(frame_losses).mean()
     ms_ssim_loss = torch.stack(frame_ms_ssim_losses).mean()
     vgg_loss = torch.stack(frame_vgg_losses).mean()
-    prediction_sequence = torch.stack(
-        [prediction[0] for prediction in predictions],
-        dim=0,
-    ).unsqueeze(0)
+    prediction_sequence = torch.stack(predictions, dim=1)
     temporal_loss = temporal_loss_function(
         prediction_sequence,
-        target.unsqueeze(0),
-        mask.unsqueeze(0),
+        target,
+        mask,
     )
     total_loss = spatial_weight * spatial_loss + temporal_weight * temporal_loss
     return (
@@ -367,7 +385,18 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--clip-index", type=int, default=0)
     parser.add_argument("--crop-size", type=int, default=256)
     parser.add_argument("--minimum-mask-fraction", type=float, default=0.05)
-    parser.add_argument("--base-channels", type=int, default=16)
+    parser.add_argument(
+        "--model",
+        choices=("baseline", "teacher"),
+        default="baseline",
+        help="Shared baseline U-Net or the paper's dual-stream teacher",
+    )
+    parser.add_argument(
+        "--base-channels",
+        type=int,
+        default=None,
+        help="Base width (default: 16 baseline, 64 teacher)",
+    )
     parser.add_argument("--learning-rate", type=float, default=1e-4)
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--gradient-clip", type=float, default=1.0)
@@ -435,7 +464,7 @@ def main() -> None:
         raise ValueError("clip-index must be non-negative")
     if arguments.crop_size <= 0:
         raise ValueError("crop-size must be positive")
-    if arguments.base_channels <= 0:
+    if arguments.base_channels is not None and arguments.base_channels <= 0:
         raise ValueError("base-channels must be positive")
     if arguments.log_interval <= 0:
         raise ValueError("log-interval must be positive")
@@ -487,7 +516,18 @@ def main() -> None:
     )
     output_directory.mkdir(parents=True, exist_ok=True)
 
-    model = create_baseline_unet(arguments.base_channels).to(device)
+    base_channels = (
+        arguments.base_channels
+        if arguments.base_channels is not None
+        else 64
+        if arguments.model == "teacher"
+        else 16
+    )
+    model = (
+        create_teacher_unet(base_channels)
+        if arguments.model == "teacher"
+        else create_baseline_unet(base_channels)
+    ).to(device)
     if arguments.spatial_loss == "paper":
         spatial_loss_function: torch.nn.Module = PaperSpatialLoss(
             ms_ssim_weight=arguments.ms_ssim_weight,
@@ -553,7 +593,7 @@ def main() -> None:
     ]
     print(f"Loading {sequence_directory}")
     print(
-        f"Device={device}, frames={frame_count}, "
+        f"Device={device}, model={arguments.model}, frames={frame_count}, "
         f"parameters={model.parameter_count:,}, "
         f"crop_origin={sample['crop_origin']}"
     )
@@ -677,7 +717,7 @@ def main() -> None:
         final_frame_losses,
     )
 
-    checkpoint_path = output_directory / "baseline_unet_sequence_overfit.pt"
+    checkpoint_path = output_directory / f"{arguments.model}_unet_sequence_overfit.pt"
     torch.save(
         {
             "model_state_dict": model.state_dict(),
@@ -686,7 +726,14 @@ def main() -> None:
             "input_channel_names": INPUT_CHANNEL_NAMES,
             "input_channels": 15,
             "output_channels": 3,
-            "base_channels": arguments.base_channels,
+            "model": arguments.model,
+            "base_channels": base_channels,
+            "hidden_feature_channels": getattr(
+                model,
+                "hidden_feature_channels",
+                base_channels,
+            ),
+            "feature_channels": list(model.feature_channels),
             "sequence_directory": str(sequence_directory),
             "frame_directories": sample["frame_directories"],
             "crop_origin": list(sample["crop_origin"]),
@@ -724,7 +771,14 @@ def main() -> None:
         "crop_origin": list(sample["crop_origin"]),
         "mask_ratios": mask_ratios,
         "minimum_mask_fraction": arguments.minimum_mask_fraction,
-        "base_channels": arguments.base_channels,
+        "model": arguments.model,
+        "base_channels": base_channels,
+        "hidden_feature_channels": getattr(
+            model,
+            "hidden_feature_channels",
+            base_channels,
+        ),
+        "feature_channels": list(model.feature_channels),
         "parameter_count": model.parameter_count,
         "learning_rate": arguments.learning_rate,
         "weight_decay": arguments.weight_decay,

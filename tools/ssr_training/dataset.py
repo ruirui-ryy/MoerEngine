@@ -234,6 +234,36 @@ def discover_sequence_directories(root: str | Path) -> list[Path]:
     )
 
 
+def is_recurrent_sequence_directory(path: str | Path) -> bool:
+    """Return whether a sequence exports both recurrent reprojection maps."""
+
+    sequence_directory = Path(path)
+    manifest_path = sequence_directory / "sequence.json"
+    if not manifest_path.is_file():
+        return False
+    try:
+        with manifest_path.open("r", encoding="utf-8") as stream:
+            manifest = json.load(stream)
+        frames = manifest.get("frames", [])
+        if not frames:
+            return False
+        first_frame = min(frames, key=lambda entry: int(entry["index"]))
+        metadata_path = (
+            sequence_directory
+            / str(first_frame["directory"])
+            / "metadata.json"
+        )
+        with metadata_path.open("r", encoding="utf-8") as stream:
+            metadata = json.load(stream)
+        tensor_names = {
+            str(entry["name"])
+            for entry in metadata.get("tensors", [])
+        }
+        return set(REPROJECTION_TENSORS).issubset(tensor_names)
+    except (KeyError, TypeError, ValueError, OSError, json.JSONDecodeError):
+        return False
+
+
 def _load_metadata(frame_directory: Path) -> dict[str, Any]:
     metadata_path = frame_directory / "metadata.json"
     if not metadata_path.is_file():
@@ -942,6 +972,7 @@ class SsrSequenceDataset(TorchDataset):
         minimum_mask_fraction: float = 0.01,
         crop_attempts: int = 32,
         seed: int | None = None,
+        random_crop_each_access: bool = True,
     ) -> None:
         if torch is None:
             raise RuntimeError("PyTorch is required to use SsrSequenceDataset")
@@ -983,13 +1014,43 @@ class SsrSequenceDataset(TorchDataset):
         self.apply_reinhard = apply_reinhard
         self.minimum_mask_fraction = minimum_mask_fraction
         self.crop_attempts = crop_attempts
-        self.rng = np.random.default_rng(seed)
+        self.seed = seed
+        self.random_crop_each_access = random_crop_each_access
+        self._main_process_rng = np.random.default_rng(seed)
+        self._worker_rngs: dict[int, np.random.Generator] = {}
+
+    def _rng(self) -> np.random.Generator:
+        worker_info = torch.utils.data.get_worker_info()
+        if worker_info is None:
+            return self._main_process_rng
+        if worker_info.id not in self._worker_rngs:
+            self._worker_rngs[worker_info.id] = np.random.default_rng(
+                worker_info.seed
+            )
+        return self._worker_rngs[worker_info.id]
+
+    def get_main_rng_state(self) -> dict[str, Any]:
+        """Return the main-process crop RNG state for checkpointing."""
+
+        return self._main_process_rng.bit_generator.state
+
+    def set_main_rng_state(self, state: dict[str, Any]) -> None:
+        """Restore the main-process crop RNG state from a checkpoint."""
+
+        self._main_process_rng.bit_generator.state = state
 
     def __len__(self) -> int:
         return len(self.clips)
 
     def __getitem__(self, index: int) -> dict[str, Any]:
         clip = self.clips[index]
+        rng = (
+            self._rng()
+            if self.random_crop_each_access
+            else np.random.default_rng(
+                np.random.SeedSequence((self.seed or 0, index))
+            )
+        )
         sequence = load_training_sequence(
             clip.frame_directories,
             sequence_directory=clip.sequence_directory,
@@ -997,7 +1058,7 @@ class SsrSequenceDataset(TorchDataset):
             apply_reinhard=self.apply_reinhard,
             minimum_mask_fraction=self.minimum_mask_fraction,
             crop_attempts=self.crop_attempts,
-            rng=self.rng,
+            rng=rng,
         )
         return {
             "current": torch.from_numpy(sequence.current),

@@ -1,5 +1,9 @@
 """Utilities for preparing MoerEngine neural SSR training data."""
 
+from .augmentation import (
+    AugmentedSsrSequenceDataset,
+    augment_sequence_sample,
+)
 from .dataset import (
     CURRENT_FEATURE_CHANNEL_NAMES,
     INPUT_CHANNEL_NAMES,
@@ -10,6 +14,7 @@ from .dataset import (
     build_recurrent_input,
     discover_frame_directories,
     discover_sequence_directories,
+    is_recurrent_sequence_directory,
     load_training_sequence,
     load_training_sample,
     reinhard,
@@ -24,8 +29,17 @@ from .losses import (
     masked_ms_ssim_loss,
     temporal_smape_loss,
 )
+from .model import (
+    TEACHER_AUXILIARY_CHANNELS,
+    TEACHER_RADIANCE_HISTORY_CHANNELS,
+    SsrUNet,
+    TeacherSsrUNet,
+    create_baseline_unet,
+    create_teacher_unet,
+)
 
 __all__ = [
+    "AugmentedSsrSequenceDataset",
     "CURRENT_FEATURE_CHANNEL_NAMES",
     "INPUT_CHANNEL_NAMES",
     "MaskedL1Loss",
@@ -33,13 +47,21 @@ __all__ = [
     "MaskedVggPerceptualLoss",
     "PaperSpatialLoss",
     "SsrFrameDataset",
+    "SsrUNet",
     "SsrSequenceDataset",
     "SsrTrainingSample",
     "SsrTrainingSequence",
     "TemporalSmapeLoss",
+    "TeacherSsrUNet",
+    "TEACHER_AUXILIARY_CHANNELS",
+    "TEACHER_RADIANCE_HISTORY_CHANNELS",
     "build_recurrent_input",
+    "augment_sequence_sample",
+    "create_baseline_unet",
+    "create_teacher_unet",
     "discover_frame_directories",
     "discover_sequence_directories",
+    "is_recurrent_sequence_directory",
     "load_training_sequence",
     "load_training_sample",
     "masked_l1_loss",

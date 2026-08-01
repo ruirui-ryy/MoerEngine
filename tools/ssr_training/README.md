@@ -54,9 +54,8 @@ dataset = SsrFrameDataset(
 sample = dataset[0]
 ```
 
-The current class loads independent frames. Paper-equivalent recurrent training
-will require a sequence dataset with continuous 10-frame clips and feedback
-from previous network outputs.
+Use `SsrSequenceDataset` below for paper-equivalent recurrent clips and
+feedback from previous network outputs.
 
 ## Baseline model
 
@@ -68,8 +67,29 @@ from previous network outputs.
 - bilinear upsampling and skip concatenation;
 - 3-channel sigmoid output in Reinhard LDR space.
 
-This model verifies the data and optimization pipeline. It is not yet the
-paper's dual-stream teacher or compressed student.
+This model verifies the data and optimization pipeline and later serves as the
+structural starting point for the compact student.
+
+## Dual-stream teacher model
+
+`TeacherSsrUNet` implements the paper's five-level teacher architecture:
+
+- a 9-channel radiance/history stream containing noisy SSR and both warped
+  historical predictions;
+- a separate 6-channel auxiliary stream containing projected lobe, edge
+  factor, and normalized hit distance;
+- dilated convolution blocks in both encoders;
+- one `1x1` feature-fusion block at every scale;
+- an ASPP bottleneck with parallel dilation rates `1, 2, 4, 8`;
+- fused U-Net skips and a 3-channel sigmoid output;
+- `forward_with_features()` returning both the image and final decoder feature
+  `Z_T` required by the later distillation loss.
+
+The paper specifies the dual streams, five levels, dilated encoder, ASPP,
+scale-wise `1x1` fusion, and a 64-channel final teacher feature. It does not
+publish exact dilation rates or the complete channel table. The defaults above
+are therefore recorded implementation choices. `create_teacher_unet()` uses a
+base width of 64 and contains about 39.9 million parameters.
 
 ## Capture a continuous sequence
 
@@ -241,6 +261,23 @@ python tools/ssr_training/train_sequence_overfit.py `
     --device cuda
 ```
 
+Train or overfit the full-width dual-stream teacher by selecting
+`--model teacher`. Its default base width becomes 64 when `--base-channels` is
+omitted:
+
+```powershell
+python tools/ssr_training/train_sequence_overfit.py `
+    SEQUENCE_DIRECTORY `
+    --model teacher `
+    --clip-length 10 `
+    --crop-size 256 `
+    --spatial-loss paper `
+    --device cuda
+```
+
+Use `--base-channels 4` or `8` only for fast architecture and gradient checks.
+These reduced models are not the full paper teacher.
+
 For a fast pipeline or gradient check without VGG19, select the previous
 masked-L1 proxy:
 
@@ -253,13 +290,72 @@ python tools/ssr_training/train_sequence_overfit.py `
 For a longer exported sequence, select a contiguous 10-frame clip with
 `--clip-length 10 --clip-index N`. The output directory contains:
 
-- `baseline_unet_sequence_overfit.pt`;
+- `baseline_unet_sequence_overfit.pt` or
+  `teacher_unet_sequence_overfit.pt`;
 - `training_log.json` with total and per-frame losses;
 - `preview_initial/frame_NNNN.png`;
 - `preview_final/frame_NNNN.png`.
 
 Each frame preview includes noisy SSR, both dynamically generated feedback
 images, GT, prediction, masked prediction, absolute error, and reflection
-mask. This trains the baseline shared U-Net with the paper's reconstruction
-losses. The dual-stream teacher model and knowledge-distillation loss remain
-separate subsequent stages.
+mask. Both the shared baseline and dual-stream teacher can use the paper's
+complete reconstruction losses. Student feature alignment and knowledge
+distillation remain separate subsequent stages.
+
+## Multi-sequence teacher training
+
+`train_teacher.py` is the full training entry point for the dual-stream
+teacher. It discovers every sequence containing both reprojection maps,
+constructs overlapping 10-frame clips, and randomly selects a new mask-rich
+crop whenever a training clip is revisited.
+
+The same augmentation is applied to every frame in a clip. Rotations and
+flips also transform the glossy-lobe direction vectors, both reprojection UV
+fields, and their validity masks, preserving recurrent sampling exactly.
+
+```powershell
+python tools/ssr_training/train_teacher.py `
+    target/bin/Debug/saved/ssr_dataset `
+    --epochs 100 `
+    --clip-length 10 `
+    --crop-size 256 `
+    --base-channels 64 `
+    --batch-size 1 `
+    --num-workers 4 `
+    --amp `
+    --device cuda
+```
+
+Defaults follow the published training setup where specified: 100 epochs,
+10-frame clips, `256x256` random crops, AdamW, and learning rate `1e-4`.
+Rotation and horizontal/vertical flipping are enabled by default. The paper
+uses the first 450 and final 50 frames of each 500-frame scene sequence. Since
+MoerEngine commonly exports many shorter sequence directories, this trainer
+instead performs a deterministic 9:1 split by sequence directory, preventing
+overlapping clips from crossing the split. Supply `--validation-root` for a
+fully independent validation dataset. A single-sequence run reuses that
+sequence for validation and prints a warning; this mode is only for pipeline
+checks.
+
+The output directory contains:
+
+- `training_config.json`: resolved configuration and sequence split;
+- `metrics.jsonl`: one train/validation record per epoch;
+- `teacher_latest.pt`: most recent resumable checkpoint;
+- `teacher_best.pt`: checkpoint with the lowest validation loss.
+
+Resume after interruption with the same architectural and dataset arguments:
+
+```powershell
+python tools/ssr_training/train_teacher.py `
+    DATASET_ROOT `
+    --epochs 100 `
+    --resume target/ssr_teacher_training/teacher_latest.pt `
+    --amp `
+    --device cuda
+```
+
+The checkpoint restores the model, AdamW optimizer, AMP scaler, epoch/global
+step, and random states used for shuffling, augmentation, and main-process
+crop selection. Use `--steps-per-epoch` and `--validation-steps` for quick
+pipeline checks; zero means consume the complete loader.

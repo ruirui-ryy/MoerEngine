@@ -1,9 +1,4 @@
-"""Baseline U-Net for MoerEngine neural SSR experiments.
-
-This is deliberately a simple shared-encoder model used to verify the data and
-training pipeline. It is not yet the paper's dual-stream teacher network or its
-compressed student network.
-"""
+"""Baseline and dual-stream teacher U-Nets for neural SSR experiments."""
 
 from __future__ import annotations
 
@@ -12,6 +7,10 @@ from collections.abc import Sequence
 import torch
 from torch import nn
 from torch.nn import functional as F
+
+
+TEACHER_RADIANCE_HISTORY_CHANNELS = (0, 1, 2, 9, 10, 11, 12, 13, 14)
+TEACHER_AUXILIARY_CHANNELS = (3, 4, 5, 6, 7, 8)
 
 
 def _group_count(channel_count: int, maximum_groups: int = 8) -> int:
@@ -96,6 +95,184 @@ class UpBlock(nn.Module):
         return self.block(torch.cat((value, skip), dim=1))
 
 
+class DilatedConvBlock(nn.Module):
+    """Two convolutions with a dilated second layer for a wider field of view."""
+
+    def __init__(
+        self,
+        input_channels: int,
+        output_channels: int,
+        *,
+        dilation: int = 2,
+    ) -> None:
+        super().__init__()
+        if dilation <= 0:
+            raise ValueError("dilation must be positive")
+        group_count = _group_count(output_channels)
+        self.layers = nn.Sequential(
+            nn.Conv2d(
+                input_channels,
+                output_channels,
+                kernel_size=3,
+                padding=1,
+                bias=False,
+            ),
+            nn.GroupNorm(group_count, output_channels),
+            nn.SiLU(),
+            nn.Conv2d(
+                output_channels,
+                output_channels,
+                kernel_size=3,
+                padding=dilation,
+                dilation=dilation,
+                bias=False,
+            ),
+            nn.GroupNorm(group_count, output_channels),
+            nn.SiLU(),
+        )
+
+    def forward(self, value: torch.Tensor) -> torch.Tensor:
+        return self.layers(value)
+
+
+class DilatedDownBlock(nn.Module):
+    """Stride-2 downsampling followed by a dilated convolution block."""
+
+    def __init__(
+        self,
+        input_channels: int,
+        output_channels: int,
+        *,
+        dilation: int = 2,
+    ) -> None:
+        super().__init__()
+        self.downsample = nn.Conv2d(
+            input_channels,
+            output_channels,
+            kernel_size=3,
+            stride=2,
+            padding=1,
+            bias=False,
+        )
+        self.block = DilatedConvBlock(
+            output_channels,
+            output_channels,
+            dilation=dilation,
+        )
+
+    def forward(self, value: torch.Tensor) -> torch.Tensor:
+        return self.block(self.downsample(value))
+
+
+class TeacherEncoder(nn.Module):
+    """One independent stream of the teacher's dual-stream encoder."""
+
+    def __init__(
+        self,
+        input_channels: int,
+        feature_channels: Sequence[int],
+        *,
+        dilation: int,
+    ) -> None:
+        super().__init__()
+        features = tuple(feature_channels)
+        self.input_block = DilatedConvBlock(
+            input_channels,
+            features[0],
+            dilation=dilation,
+        )
+        self.down_blocks = nn.ModuleList(
+            DilatedDownBlock(
+                input_count,
+                output_count,
+                dilation=dilation,
+            )
+            for input_count, output_count in zip(features[:-1], features[1:])
+        )
+
+    def forward(self, value: torch.Tensor) -> list[torch.Tensor]:
+        features = [self.input_block(value)]
+        for down_block in self.down_blocks:
+            features.append(down_block(features[-1]))
+        return features
+
+
+class FeatureFusionBlock(nn.Module):
+    """Fuse equal-resolution features from both teacher streams with 1x1 conv."""
+
+    def __init__(self, channels: int) -> None:
+        super().__init__()
+        self.layers = nn.Sequential(
+            nn.Conv2d(channels * 2, channels, kernel_size=1, bias=False),
+            nn.GroupNorm(_group_count(channels), channels),
+            nn.SiLU(),
+        )
+
+    def forward(
+        self,
+        radiance_history: torch.Tensor,
+        auxiliary: torch.Tensor,
+    ) -> torch.Tensor:
+        if radiance_history.shape != auxiliary.shape:
+            raise ValueError(
+                "Teacher stream feature shapes do not match: "
+                f"{tuple(radiance_history.shape)} and {tuple(auxiliary.shape)}"
+            )
+        return self.layers(torch.cat((radiance_history, auxiliary), dim=1))
+
+
+class AtrousSpatialPyramidPooling(nn.Module):
+    """Parallel multi-rate convolutions used at the teacher bottleneck."""
+
+    def __init__(
+        self,
+        channels: int,
+        *,
+        dilation_rates: Sequence[int] = (1, 2, 4, 8),
+    ) -> None:
+        super().__init__()
+        rates = tuple(int(rate) for rate in dilation_rates)
+        if not rates or any(rate <= 0 for rate in rates):
+            raise ValueError(f"ASPP dilation rates must be positive, got {rates}")
+        self.dilation_rates = rates
+        self.branches = nn.ModuleList(
+            self._make_branch(channels, rate)
+            for rate in rates
+        )
+        self.project = nn.Sequential(
+            nn.Conv2d(
+                channels * len(rates),
+                channels,
+                kernel_size=1,
+                bias=False,
+            ),
+            nn.GroupNorm(_group_count(channels), channels),
+            nn.SiLU(),
+        )
+
+    @staticmethod
+    def _make_branch(channels: int, dilation: int) -> nn.Sequential:
+        kernel_size = 1 if dilation == 1 else 3
+        padding = 0 if kernel_size == 1 else dilation
+        return nn.Sequential(
+            nn.Conv2d(
+                channels,
+                channels,
+                kernel_size=kernel_size,
+                padding=padding,
+                dilation=dilation if kernel_size == 3 else 1,
+                bias=False,
+            ),
+            nn.GroupNorm(_group_count(channels), channels),
+            nn.SiLU(),
+        )
+
+    def forward(self, value: torch.Tensor) -> torch.Tensor:
+        return self.project(
+            torch.cat([branch(value) for branch in self.branches], dim=1)
+        )
+
+
 class SsrUNet(nn.Module):
     """Five-level baseline U-Net mapping 15 SSR features to LDR RGB."""
 
@@ -175,6 +352,141 @@ class SsrUNet(nn.Module):
         return sum(parameter.numel() for parameter in self.parameters())
 
 
+class TeacherSsrUNet(nn.Module):
+    """Five-level dual-stream teacher network from the neural SSR paper.
+
+    Current noisy radiance and both recurrent RGB histories form the 9-channel
+    radiance/history stream. The projected lobe, edge factor, and normalized
+    hit distance form the independent 6-channel auxiliary stream. Equal-scale
+    encoder features are fused by 1x1 convolutions before decoding.
+    """
+
+    def __init__(
+        self,
+        output_channels: int = 3,
+        feature_channels: Sequence[int] = (64, 128, 256, 384, 512),
+        *,
+        encoder_dilation: int = 2,
+        aspp_dilation_rates: Sequence[int] = (1, 2, 4, 8),
+    ) -> None:
+        super().__init__()
+        features = tuple(int(value) for value in feature_channels)
+        if len(features) != 5:
+            raise ValueError(
+                "The paper teacher uses exactly five U-Net levels, got "
+                f"{len(features)}"
+            )
+        if any(value <= 0 for value in features):
+            raise ValueError(f"Feature channels must be positive, got {features}")
+        if output_channels <= 0:
+            raise ValueError("output_channels must be positive")
+
+        self.input_channels = 15
+        self.output_channels = int(output_channels)
+        self.feature_channels = features
+        self.encoder_dilation = int(encoder_dilation)
+        self.radiance_history_encoder = TeacherEncoder(
+            len(TEACHER_RADIANCE_HISTORY_CHANNELS),
+            features,
+            dilation=self.encoder_dilation,
+        )
+        self.auxiliary_encoder = TeacherEncoder(
+            len(TEACHER_AUXILIARY_CHANNELS),
+            features,
+            dilation=self.encoder_dilation,
+        )
+        self.fusion_blocks = nn.ModuleList(
+            FeatureFusionBlock(channels)
+            for channels in features
+        )
+        self.bottleneck = AtrousSpatialPyramidPooling(
+            features[-1],
+            dilation_rates=aspp_dilation_rates,
+        )
+        self.up_blocks = nn.ModuleList(
+            UpBlock(input_count, skip_count)
+            for input_count, skip_count in zip(
+                reversed(features[1:]),
+                reversed(features[:-1]),
+            )
+        )
+        self.output_head = nn.Conv2d(
+            features[0],
+            self.output_channels,
+            kernel_size=1,
+        )
+        self.reset_parameters()
+
+    @staticmethod
+    def split_inputs(
+        value: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if value.ndim != 4:
+            raise ValueError(
+                f"Expected input shape [N,C,H,W], received {tuple(value.shape)}"
+            )
+        if value.shape[1] != 15:
+            raise ValueError(
+                f"Expected 15 input channels, received {value.shape[1]}"
+            )
+        radiance_history = torch.cat(
+            (value[:, 0:3], value[:, 9:15]),
+            dim=1,
+        )
+        auxiliary = value[:, 3:9]
+        return radiance_history, auxiliary
+
+    def reset_parameters(self) -> None:
+        for module in self.modules():
+            if isinstance(module, nn.Conv2d):
+                nn.init.kaiming_normal_(
+                    module.weight,
+                    mode="fan_out",
+                    nonlinearity="relu",
+                )
+                if module.bias is not None:
+                    nn.init.zeros_(module.bias)
+
+    def forward_with_features(
+        self,
+        value: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        radiance_history, auxiliary = self.split_inputs(value)
+        radiance_features = self.radiance_history_encoder(radiance_history)
+        auxiliary_features = self.auxiliary_encoder(auxiliary)
+        fused_features = [
+            fusion(radiance_feature, auxiliary_feature)
+            for fusion, radiance_feature, auxiliary_feature in zip(
+                self.fusion_blocks,
+                radiance_features,
+                auxiliary_features,
+            )
+        ]
+
+        decoder_feature = self.bottleneck(fused_features[-1])
+        for up_block, skip in zip(
+            self.up_blocks,
+            reversed(fused_features[:-1]),
+        ):
+            decoder_feature = up_block(decoder_feature, skip)
+        output = torch.sigmoid(self.output_head(decoder_feature))
+        return output, decoder_feature
+
+    def forward(self, value: torch.Tensor) -> torch.Tensor:
+        output, _ = self.forward_with_features(value)
+        return output
+
+    @property
+    def hidden_feature_channels(self) -> int:
+        """Channels in Z_T, the final decoder feature used for distillation."""
+
+        return self.feature_channels[0]
+
+    @property
+    def parameter_count(self) -> int:
+        return sum(parameter.numel() for parameter in self.parameters())
+
+
 def create_baseline_unet(base_channels: int = 16) -> SsrUNet:
     """Construct the default five-level model with a scalable width."""
 
@@ -188,3 +500,18 @@ def create_baseline_unet(base_channels: int = 16) -> SsrUNet:
         base_channels * 8,
     )
     return SsrUNet(feature_channels=features)
+
+
+def create_teacher_unet(base_channels: int = 64) -> TeacherSsrUNet:
+    """Construct the paper's five-level dual-stream teacher model."""
+
+    if base_channels <= 0:
+        raise ValueError("base_channels must be positive")
+    features = (
+        base_channels,
+        base_channels * 2,
+        base_channels * 4,
+        base_channels * 6,
+        base_channels * 8,
+    )
+    return TeacherSsrUNet(feature_channels=features)
