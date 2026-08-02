@@ -271,7 +271,7 @@ def _masked_ssim_components(
     return luminance_mean, contrast_structure_mean
 
 
-def masked_ms_ssim_loss(
+def _masked_ms_ssim_loss_impl(
     prediction: torch.Tensor,
     target: torch.Tensor,
     mask: torch.Tensor,
@@ -282,7 +282,7 @@ def masked_ms_ssim_loss(
     weights: tuple[float, ...] = MS_SSIM_WEIGHTS,
     epsilon: float = 1e-8,
 ) -> torch.Tensor:
-    """Masked five-scale MS-SSIM loss for RGB tensors in ``[B,C,H,W]``."""
+    """Float32-or-higher implementation of masked five-scale MS-SSIM."""
 
     if prediction.shape != target.shape:
         raise ValueError(
@@ -361,6 +361,44 @@ def masked_ms_ssim_loss(
         torch.stack(factors).pow(level_weights),
     ).clamp(0.0, 1.0)
     return 1.0 - score
+
+
+def masked_ms_ssim_loss(
+    prediction: torch.Tensor,
+    target: torch.Tensor,
+    mask: torch.Tensor,
+    *,
+    data_range: float = 1.0,
+    window_size: int = 11,
+    window_sigma: float = 1.5,
+    weights: tuple[float, ...] = MS_SSIM_WEIGHTS,
+    epsilon: float = 1e-8,
+) -> torch.Tensor:
+    """Masked five-scale MS-SSIM with AMP-safe float32 accumulation.
+
+    SSIM's masked local moments contain divisions by very small weights.
+    Computing them under float16 autocast makes the default ``1e-8`` epsilon
+    underflow to zero, producing ``0 / 0`` outside the reflection mask. Keep
+    this numerically sensitive reduction in float32 while preserving the
+    gradient path back to an autocast model output.
+    """
+
+    computation_dtype = (
+        torch.float32
+        if prediction.dtype in (torch.float16, torch.bfloat16)
+        else prediction.dtype
+    )
+    with torch.autocast(device_type=prediction.device.type, enabled=False):
+        return _masked_ms_ssim_loss_impl(
+            prediction.to(dtype=computation_dtype),
+            target.to(dtype=computation_dtype),
+            mask.to(dtype=computation_dtype),
+            data_range=data_range,
+            window_size=window_size,
+            window_sigma=window_sigma,
+            weights=weights,
+            epsilon=epsilon,
+        )
 
 
 class MaskedMsSsimLoss(nn.Module):

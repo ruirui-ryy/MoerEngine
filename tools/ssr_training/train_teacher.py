@@ -156,6 +156,8 @@ def _run_epoch(
     model.train(is_training)
     totals = {name: 0.0 for name in LOSS_NAMES}
     gradient_norm_total = 0.0
+    finite_gradient_count = 0
+    gradient_overflow_steps = 0
     batch_count = 0
     context = nullcontext() if is_training else torch.no_grad()
     with context:
@@ -180,6 +182,27 @@ def _run_epoch(
                 )
                 loss_values = result[:5]
 
+            non_finite_losses = [
+                name
+                for name, value in zip(LOSS_NAMES, loss_values)
+                if not bool(torch.isfinite(value.detach()).all().item())
+            ]
+            if non_finite_losses:
+                phase = "training" if is_training else "validation"
+                loss_summary = ", ".join(
+                    f"{name}={float(value.detach().float().item())}"
+                    for name, value in zip(LOSS_NAMES, loss_values)
+                )
+                sequence_directories = sample.get(
+                    "sequence_directory",
+                    "unknown sequence",
+                )
+                raise FloatingPointError(
+                    f"Non-finite {phase} loss in batch {batch_count + 1} "
+                    f"for {sequence_directories}: "
+                    f"{', '.join(non_finite_losses)}; {loss_summary}"
+                )
+
             if optimizer is not None:
                 scaler.scale(loss_values[0]).backward()
                 scaler.unscale_(optimizer)
@@ -201,7 +224,15 @@ def _run_epoch(
                     )
                 scaler.step(optimizer)
                 scaler.update()
-                gradient_norm_total += float(gradient_norm)
+                if bool(torch.isfinite(gradient_norm.detach()).all().item()):
+                    gradient_norm_total += float(gradient_norm)
+                    finite_gradient_count += 1
+                else:
+                    # GradScaler detects these non-finite gradients during
+                    # unscale_(), skips the optimizer step, and lowers its
+                    # scale. Record the calibration event without poisoning
+                    # the epoch's otherwise finite gradient statistic.
+                    gradient_overflow_steps += 1
 
             for name, value in zip(LOSS_NAMES, loss_values):
                 totals[name] += float(value.detach().item())
@@ -214,7 +245,12 @@ def _run_epoch(
         for name, value in totals.items()
     }
     if is_training:
-        metrics["gradient_norm"] = gradient_norm_total / batch_count
+        metrics["gradient_norm"] = (
+            gradient_norm_total / finite_gradient_count
+            if finite_gradient_count > 0
+            else 0.0
+        )
+        metrics["gradient_overflow_steps"] = gradient_overflow_steps
     return metrics, batch_count
 
 
@@ -548,6 +584,11 @@ def main() -> None:
         print(
             f"epoch {epoch:4d}/{arguments.epochs}: train={train_metrics['loss']:.6f}"
             f"{validation_text}, grad={train_metrics['gradient_norm']:.4f}, elapsed={elapsed:.1f}s"
+            + (
+                f", gradient_overflows={train_metrics['gradient_overflow_steps']}"
+                if train_metrics["gradient_overflow_steps"] > 0
+                else ""
+            )
         )
 
         validation_value = (

@@ -328,6 +328,11 @@ python tools/ssr_training/train_teacher.py `
 
 Defaults follow the published training setup where specified: 100 epochs,
 10-frame clips, `256x256` random crops, AdamW, and learning rate `1e-4`.
+With `--amp`, network and VGG operations use float16 where supported, while
+the numerically sensitive masked MS-SSIM reduction remains in float32. The
+trainer stops immediately and identifies the offending sequence if any loss
+component becomes NaN or infinite. Initial GradScaler calibration overflows
+are reported separately and their optimizer steps are skipped automatically.
 Rotation and horizontal/vertical flipping are enabled by default. The paper
 uses the first 450 and final 50 frames of each 500-frame scene sequence. Since
 MoerEngine commonly exports many shorter sequence directories, this trainer
