@@ -364,3 +364,32 @@ The checkpoint restores the model, AdamW optimizer, AMP scaler, epoch/global
 step, and random states used for shuffling, augmentation, and main-process
 crop selection. Use `--steps-per-epoch` and `--validation-steps` for quick
 pipeline checks; zero means consume the complete loader.
+
+## Teacher evaluation
+
+Use `evaluate_teacher.py` to evaluate a checkpoint on a held-out dataset with
+the same deterministic crop, recurrent reprojection, loss configuration, and
+Reinhard-domain inputs used during training:
+
+```powershell
+python tools/ssr_training/evaluate_teacher.py `
+    D:\Datasets\MoerSSR\models\teacher_v1\teacher_best.pt `
+    D:\Datasets\MoerSSR\v1\validation `
+    --amp `
+    --device cuda `
+    --output-directory D:\Datasets\MoerSSR\models\teacher_v1\evaluation
+```
+
+The evaluator processes every validation clip unless `--maximum-clips` is
+specified. It writes:
+
+- `summary.json`: overall and per-sequence loss statistics;
+- `clips.jsonl`: crop, source frames, timings, and metrics for every clip;
+- `previews/`: noisy SSR, recurrent feedback, GT, prediction, error, and mask
+  comparison sheets for the first three clips by default.
+
+In addition to the paper spatial and temporal losses, evaluation reports
+masked L1 for both the Teacher prediction and raw noisy SSR. The
+`masked_l1_improvement_ratio` is positive only when the Teacher improves on
+the renderer input. Training-sequence overlap is detected and reported so a
+training-set score is not mistaken for independent validation performance.
