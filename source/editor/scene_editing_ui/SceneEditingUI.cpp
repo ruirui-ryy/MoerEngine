@@ -77,7 +77,7 @@ void SceneEditingUI::ShowLightingSection(Scene& scene) {
     }
 
     ImGui::Separator();
-    ImGui::SliderFloat3("PointLight Position", (float*)&m_add_point_light_position, -20.f, 20.f);
+    ImGui::InputFloat3("PointLight Position", (float*)&m_add_point_light_position);
     ImGui::ColorEdit3("PointLight Color", (float*)&m_add_point_light_color);
     ImGui::SliderFloat(
         "PointLight Intensity",
@@ -87,14 +87,50 @@ void SceneEditingUI::ShowLightingSection(Scene& scene) {
         "%.0f",
         ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_NoRoundToFormat
     );
-    if (ImGui::Button("Add Point Light")) {
+
+    auto add_point_light = [&](const float3& position) {
+        m_add_point_light_position = position;
         if (SceneEditing::AddPointLight(
-                scene, m_add_point_light_position, m_add_point_light_color, m_add_point_light_intensity
+                scene, position, m_add_point_light_color, m_add_point_light_intensity
             )) {
             m_last_light_status = "Point light created";
         } else {
             m_last_light_status = "Create point light failed";
         }
+    };
+
+    float3 camera_position;
+    float3 camera_front;
+    const bool has_camera =
+        SceneEditing::TryGetMainCameraPose(scene, camera_position, camera_front);
+
+    ImGui::SliderFloat(
+        "Distance In Front Of Camera",
+        &m_add_point_light_camera_distance,
+        0.1f,
+        50.f,
+        "%.1f"
+    );
+    ImGui::BeginDisabled(!has_camera);
+    if (ImGui::Button("Add At Camera")) {
+        add_point_light(camera_position);
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Add In Front Of Camera")) {
+        add_point_light(camera_position + camera_front * m_add_point_light_camera_distance);
+    }
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip(
+            "Look toward the area you want to light, then place the light at the selected distance."
+        );
+    }
+    if (!has_camera) {
+        ImGui::TextDisabled("No camera found; use the position fields instead.");
+    }
+
+    if (ImGui::Button("Add Point Light")) {
+        add_point_light(m_add_point_light_position);
     }
     if (!m_last_light_status.empty()) {
         ImGui::TextDisabled("%s", m_last_light_status.c_str());

@@ -126,7 +126,7 @@ def _create_spatial_loss(
     spatial_loss_name: str,
     device: torch.device,
     vgg_weights: Path | None,
-    vgg_download_directory: Path,
+    vgg_download_directory: Path | None,
 ) -> torch.nn.Module:
     if spatial_loss_name == "l1":
         return MaskedL1Loss()
@@ -185,7 +185,8 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument(
         "--vgg-download-directory",
         type=Path,
-        default=Path("target/ssr_training_weights"),
+        default=None,
+        help="VGG19 cache directory (default: persistent PyTorch hub cache)",
     )
     parser.add_argument(
         "--preview-clips",

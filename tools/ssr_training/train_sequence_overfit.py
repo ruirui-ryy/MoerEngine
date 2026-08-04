@@ -417,8 +417,8 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument(
         "--vgg-download-directory",
         type=Path,
-        default=Path("target/ssr_training_weights"),
-        help="Cache directory for the official VGG19 checkpoint",
+        default=None,
+        help="VGG19 cache directory (default: persistent PyTorch hub cache)",
     )
     parser.add_argument(
         "--spatial-weight",

@@ -27,6 +27,24 @@ entt::entity FindMainDirectionalLightEntity(const Scene& scene) {
     return entt::null;
 }
 
+entt::entity FindMainCameraEntity(const Scene& scene) {
+    const auto& registry = scene.r();
+
+    auto main_camera_view = registry.view<ecs::CCamera, ecs::CTagMainCamera>();
+    auto main_camera_it   = main_camera_view.begin();
+    if (main_camera_it != main_camera_view.end()) {
+        return *main_camera_it;
+    }
+
+    auto fallback_view = registry.view<ecs::CCamera>();
+    auto fallback_it   = fallback_view.begin();
+    if (fallback_it != fallback_view.end()) {
+        return *fallback_it;
+    }
+
+    return entt::null;
+}
+
 float3 SanitizeDirectionalLightDirection(const float3& direction, const float3& fallback_direction) {
     if (Lengthf(direction) <= 1e-5f) {
         return Normalizef(fallback_direction);
@@ -62,6 +80,18 @@ bool SetMainDirectionalLightDirection(Scene& scene, const float3& direction) {
     scene.Patch<ecs::CNode>(light_entity, [&](ecs::CNode& c_node) {
         c_node.rotation = Quaternion(float3(0.f, 0.f, -1.f), desired_direction);
     });
+    return true;
+}
+
+bool TryGetMainCameraPose(const Scene& scene, float3& out_position, float3& out_front) {
+    const entt::entity camera_entity = FindMainCameraEntity(scene);
+    if (camera_entity == entt::null) {
+        return false;
+    }
+
+    const Camera& camera = scene.r().get<ecs::CCamera>(camera_entity).camera;
+    out_position         = camera.GetPosition();
+    out_front            = camera.GetFront();
     return true;
 }
 

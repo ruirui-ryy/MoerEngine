@@ -236,9 +236,11 @@ total   = 0.9 * spatial + 0.1 * temporal_SMAPE
 ```
 
 Both `0.9 / 0.1` pairs and the temporal epsilon match the paper. On first use,
-the official VGG19 checkpoint is cached under `target/ssr_training_weights`.
-Use `--vgg-weights PATH` to load an existing torchvision-compatible checkpoint
-instead.
+the official VGG19 checkpoint is cached in PyTorch's persistent hub cache, so
+`just clean` does not remove it. The loader verifies its SHA-256 hash, removes
+a corrupt cached file, and retries one interrupted download. Use
+`--vgg-download-directory PATH` to select another persistent cache or
+`--vgg-weights PATH` to load an existing torchvision-compatible checkpoint.
 
 ```powershell
 python tools/ssr_training/train_sequence_overfit.py

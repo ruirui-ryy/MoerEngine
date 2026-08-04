@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import warnings
 from pathlib import Path
 
 import torch
@@ -10,9 +12,80 @@ from torch.nn import functional as F
 
 
 VGG19_WEIGHTS_URL = "https://download.pytorch.org/models/vgg19-dcbb9e9d.pth"
+VGG19_WEIGHTS_FILENAME = "vgg19-dcbb9e9d.pth"
+VGG19_WEIGHTS_HASH_PREFIX = "dcbb9e9d"
 VGG19_FEATURE_LAYERS = (3, 8, 17, 26)
 VGG19_FEATURE_NAMES = ("relu1_2", "relu2_2", "relu3_4", "relu4_4")
 MS_SSIM_WEIGHTS = (0.0448, 0.2856, 0.3001, 0.2363, 0.1333)
+
+
+def default_vgg19_download_directory() -> Path:
+    """Return PyTorch's persistent checkpoint cache directory."""
+
+    return Path(torch.hub.get_dir()) / "checkpoints"
+
+
+def _checkpoint_has_expected_hash(path: Path) -> bool:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest().startswith(VGG19_WEIGHTS_HASH_PREFIX)
+
+
+def _load_official_vgg19_weights(
+    download_directory: str | Path | None,
+) -> dict[str, torch.Tensor]:
+    directory = (
+        Path(download_directory)
+        if download_directory is not None
+        else default_vgg19_download_directory()
+    )
+    directory.mkdir(parents=True, exist_ok=True)
+    checkpoint_path = directory / VGG19_WEIGHTS_FILENAME
+
+    if checkpoint_path.exists() and not _checkpoint_has_expected_hash(checkpoint_path):
+        warnings.warn(
+            f"Removing corrupt VGG19 checkpoint {checkpoint_path}",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        checkpoint_path.unlink()
+
+    # A proxy or interrupted connection can occasionally return a truncated file.
+    # PyTorch removes its temporary download after a hash failure; retry once so a
+    # transient failure does not abort an otherwise long training command.
+    for attempt in range(2):
+        try:
+            state_dict = torch.hub.load_state_dict_from_url(
+                VGG19_WEIGHTS_URL,
+                model_dir=str(directory),
+                map_location="cpu",
+                progress=True,
+                check_hash=True,
+                file_name=VGG19_WEIGHTS_FILENAME,
+            )
+            if not _checkpoint_has_expected_hash(checkpoint_path):
+                raise RuntimeError(
+                    "Downloaded VGG19 checkpoint failed SHA-256 validation: "
+                    f"{checkpoint_path}"
+                )
+            return state_dict
+        except (OSError, RuntimeError) as error:
+            if checkpoint_path.exists():
+                checkpoint_path.unlink()
+            if attempt == 1:
+                raise RuntimeError(
+                    "Unable to download a valid VGG19 checkpoint after two "
+                    f"attempts. Cache directory: {directory}"
+                ) from error
+            warnings.warn(
+                f"VGG19 checkpoint download failed validation; retrying once: {error}",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+
+    raise AssertionError("unreachable")
 
 
 def _expanded_mask(mask: torch.Tensor, reference: torch.Tensor) -> torch.Tensor:
@@ -445,18 +518,12 @@ class Vgg19FeatureExtractor(nn.Module):
         self,
         weights_path: str | Path | None = None,
         *,
-        download_directory: str | Path = "target/ssr_training_weights",
+        download_directory: str | Path | None = None,
     ) -> None:
         super().__init__()
         self.features = _make_vgg19_features()
         if weights_path is None:
-            state_dict = torch.hub.load_state_dict_from_url(
-                VGG19_WEIGHTS_URL,
-                model_dir=str(Path(download_directory)),
-                map_location="cpu",
-                progress=True,
-                check_hash=True,
-            )
+            state_dict = _load_official_vgg19_weights(download_directory)
         else:
             state_dict = torch.load(
                 Path(weights_path),
@@ -509,7 +576,7 @@ class MaskedVggPerceptualLoss(nn.Module):
         self,
         weights_path: str | Path | None = None,
         *,
-        download_directory: str | Path = "target/ssr_training_weights",
+        download_directory: str | Path | None = None,
     ) -> None:
         super().__init__()
         self.extractor = Vgg19FeatureExtractor(
@@ -572,7 +639,7 @@ class PaperSpatialLoss(nn.Module):
         ms_ssim_weight: float = 0.9,
         vgg_weight: float = 0.1,
         vgg_weights_path: str | Path | None = None,
-        vgg_download_directory: str | Path = "target/ssr_training_weights",
+        vgg_download_directory: str | Path | None = None,
     ) -> None:
         super().__init__()
         if ms_ssim_weight < 0.0 or vgg_weight < 0.0:
