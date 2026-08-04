@@ -36,6 +36,39 @@ int32_t GetEmbeddedTextureId(const std::string& path) {
     return -1;
 }
 
+static int HexDigitValue(char value) {
+    if (value >= '0' && value <= '9') {
+        return value - '0';
+    }
+    if (value >= 'a' && value <= 'f') {
+        return value - 'a' + 10;
+    }
+    if (value >= 'A' && value <= 'F') {
+        return value - 'A' + 10;
+    }
+    return -1;
+}
+
+static std::string DecodeUriPath(const std::string& uri) {
+    std::string decoded;
+    decoded.reserve(uri.size());
+
+    for (size_t i = 0; i < uri.size(); ++i) {
+        if (uri[i] == '%' && i + 2 < uri.size()) {
+            const int high = HexDigitValue(uri[i + 1]);
+            const int low  = HexDigitValue(uri[i + 2]);
+            if (high >= 0 && low >= 0) {
+                decoded.push_back(static_cast<char>((high << 4) | low));
+                i += 2;
+                continue;
+            }
+        }
+        decoded.push_back(uri[i]);
+    }
+
+    return decoded;
+}
+
 // PImpl模式，转发
 bool Parser::LoadSceneFromFile(ecs::LogicalScene& out_logical_scene, const std::filesystem::path& file_path) {
     // MARK: Assimp
@@ -438,7 +471,8 @@ bool Parser::LoadSceneFromFile(ecs::LogicalScene& out_logical_scene, const std::
             }
 
             const auto            preferred_format  = EPixelFormat::PF_R8G8B8A8_UNORM;
-            std::filesystem::path texture_file_path = file_path.parent_path() / texture_path;
+            std::filesystem::path texture_file_path =
+                file_path.parent_path() / DecodeUriPath(texture_path);
 
             return ImageIO::ReadFromFile(
                 texture_file_path, preferred_channel, preferred_format, is_generate_mipmaps
@@ -455,7 +489,7 @@ bool Parser::LoadSceneFromFile(ecs::LogicalScene& out_logical_scene, const std::
                 return "EmbeddedTexture" + std::to_string(embedded_id);
             }
 
-            const std::filesystem::path texture_name_path(texture_path);
+            const std::filesystem::path texture_name_path(DecodeUriPath(texture_path));
             const std::string           filename = texture_name_path.filename().string();
             return filename.empty() ? texture_path : filename;
         };
