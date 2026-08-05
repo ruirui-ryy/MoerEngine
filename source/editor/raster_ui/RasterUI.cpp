@@ -80,10 +80,11 @@ void RasterUI::ShowConfig() {
 
         ImGui::SliderFloat("LOD Threshold (px)", &m_config.cluster_lod_error_threshold, 0.1f, 16.0f);
 
-        ImGui::SliderInt("Force LOD Level", &m_config.force_lod_level, -1, 8, 
-            m_config.force_lod_level < 0 ? "Auto" : "%d");
+        ImGui::SliderInt(
+            "Force LOD Level", &m_config.force_lod_level, -1, 8, m_config.force_lod_level < 0 ? "Auto" : "%d"
+        );
 
-        static const char* debug_vis_names[] = { "Off", "Cluster ID", "frac(UV)", "Vertex Normal" };
+        static const char* debug_vis_names[] = {"Off", "Cluster ID", "frac(UV)", "Vertex Normal"};
         ImGui::Combo("Debug Visualization", &m_config.geometry_debug_visualization, debug_vis_names, 4);
 
         // Culling Statistics
@@ -101,8 +102,9 @@ void RasterUI::ShowConfig() {
                 // LOD 信息（独立展示，不混入剔除条形图）
                 const uint lod_active = stats.total_instances_before;
                 const uint lod_total  = lod_active + stats.lod_culled_instances;
-                ImGui::TextColored(ImVec4(0.51f, 0.39f, 0.82f, 1.0f),
-                    "LOD active: %u / %u primitives", lod_active, lod_total);
+                ImGui::TextColored(
+                    ImVec4(0.51f, 0.39f, 0.82f, 1.0f), "LOD active: %u / %u primitives", lod_active, lod_total
+                );
 
                 // 几何剔除统计（基于 LOD active 的 instance）
                 ImGui::Text(
@@ -122,10 +124,12 @@ void RasterUI::ShowConfig() {
 
                 ImGui::InvisibleButton("##CullingRatioBar", bar_size);
 
-                const float total           = float(stats.total_instances_before);
-                const float frustum_width   = total > 0 ? bar_size.x * float(stats.frustum_culled_instances) / total : 0;
-                const float occlusion_width = total > 0 ? bar_size.x * float(stats.occlusion_culled_instances) / total : 0;
-                float       rendered_width  = bar_size.x - frustum_width - occlusion_width;
+                const float total = float(stats.total_instances_before);
+                const float frustum_width =
+                    total > 0 ? bar_size.x * float(stats.frustum_culled_instances) / total : 0;
+                const float occlusion_width =
+                    total > 0 ? bar_size.x * float(stats.occlusion_culled_instances) / total : 0;
+                float rendered_width = bar_size.x - frustum_width - occlusion_width;
                 if (rendered_width < 0.0f) {
                     rendered_width = 0.0f;
                 }
@@ -511,9 +515,7 @@ void RasterUI::ShowConfig() {
 
     // MARK: SSR
     if (ImGui::TreeNode(
-            "SSR",
-            "SSR Trace: [%s]",
-            (m_config.ssr_is_ssr_enabled == 1 ? "Enable" : "Disable")
+            "SSR", "SSR Trace: [%s]", (m_config.ssr_is_ssr_enabled == 1 ? "Enable" : "Disable")
         )) {
         if (ImGui::Selectable("Enable Trace", m_config.ssr_is_ssr_enabled == 1)) {
             m_config.ssr_is_ssr_enabled = 1;
@@ -538,10 +540,7 @@ void RasterUI::ShowConfig() {
         };
         int ssr_debug_view = static_cast<int>(m_config.ssr_debug_view);
         if (ImGui::Combo(
-                "Debug View",
-                &ssr_debug_view,
-                ssr_debug_view_names,
-                IM_ARRAYSIZE(ssr_debug_view_names)
+                "Debug View", &ssr_debug_view, ssr_debug_view_names, IM_ARRAYSIZE(ssr_debug_view_names)
             )) {
             m_config.ssr_debug_view = static_cast<ESsrDebugView>(ssr_debug_view);
         }
@@ -616,6 +615,92 @@ void RasterUI::ShowConfig() {
             m_config.ssr_sequence_target_frames = Max(1, Min(m_config.ssr_sequence_target_frames, 1000));
             m_config.ssr_sequence_record_stride = Max(1, Min(m_config.ssr_sequence_record_stride, 600));
 
+            ImGui::SeparatorText("Dataset Randomization");
+            ImGui::BeginDisabled(m_config.ssr_sequence_is_recording || m_config.ssr_sequence_is_capturing);
+            ImGui::Checkbox("Enable Sequence Randomization", &m_config.ssr_dataset_randomization_enabled);
+            if (m_config.ssr_dataset_randomization_enabled) {
+                ImGui::InputInt("Random Seed", &m_config.ssr_dataset_random_seed);
+                ImGui::InputInt("Variations Per Recorded Path", &m_config.ssr_dataset_variation_count);
+                ImGui::Checkbox("Randomize Base Color", &m_config.ssr_dataset_randomize_base_color);
+                ImGui::Checkbox("Randomize Roughness", &m_config.ssr_dataset_randomize_roughness);
+                if (m_config.ssr_dataset_randomize_roughness) {
+                    ImGui::TextUnformatted("Roughness Min");
+                    ImGui::SetNextItemWidth(-1.0f);
+                    ImGui::SliderFloat(
+                        "##SSR Dataset Roughness Min",
+                        &m_config.ssr_dataset_roughness_min,
+                        0.0f,
+                        m_config.ssr_dataset_roughness_max,
+                        "%.3f"
+                    );
+                    ImGui::TextUnformatted("Roughness Max");
+                    ImGui::SetNextItemWidth(-1.0f);
+                    ImGui::SliderFloat(
+                        "##SSR Dataset Roughness Max",
+                        &m_config.ssr_dataset_roughness_max,
+                        m_config.ssr_dataset_roughness_min,
+                        1.0f,
+                        "%.3f"
+                    );
+                    if (!m_config.ssr_is_force_ground_enable_ssr) {
+                        ImGui::TextDisabled(
+                            "Enable Force Ground SSR for ground roughness randomization."
+                        );
+                    }
+                }
+                ImGui::Checkbox("Randomize Camera Path", &m_config.ssr_dataset_randomize_camera);
+                if (m_config.ssr_dataset_randomize_camera) {
+                    ImGui::TextUnformatted("Camera Position Offset (% Scene Diagonal)");
+                    ImGui::SetNextItemWidth(-1.0f);
+                    ImGui::SliderFloat(
+                        "##SSR Dataset Camera Position",
+                        &m_config.ssr_dataset_camera_position_ratio,
+                        0.0f,
+                        0.1f,
+                        "%.3f"
+                    );
+                    ImGui::TextUnformatted("Camera Yaw Offset");
+                    ImGui::SetNextItemWidth(-1.0f);
+                    ImGui::SliderFloat(
+                        "##SSR Dataset Camera Yaw",
+                        &m_config.ssr_dataset_camera_yaw_degrees,
+                        0.0f,
+                        45.0f,
+                        "%.1f deg"
+                    );
+                    ImGui::TextUnformatted("Camera Pitch Offset");
+                    ImGui::SetNextItemWidth(-1.0f);
+                    ImGui::SliderFloat(
+                        "##SSR Dataset Camera Pitch",
+                        &m_config.ssr_dataset_camera_pitch_degrees,
+                        0.0f,
+                        30.0f,
+                        "%.1f deg"
+                    );
+                    ImGui::TextUnformatted("Camera FOV Offset");
+                    ImGui::SetNextItemWidth(-1.0f);
+                    ImGui::SliderFloat(
+                        "##SSR Dataset Camera FOV",
+                        &m_config.ssr_dataset_camera_fov_degrees,
+                        0.0f,
+                        20.0f,
+                        "%.1f deg"
+                    );
+                }
+                ImGui::TextDisabled(
+                    "One material/camera variation is held fixed for the complete temporal sequence."
+                );
+                ImGui::TextDisabled("Base color affects opaque, non-emissive materials.");
+                ImGui::TextDisabled("Roughness affects only upward-facing Force Ground pixels.");
+            }
+            ImGui::EndDisabled();
+            m_config.ssr_dataset_variation_count = Max(1, Min(m_config.ssr_dataset_variation_count, 64));
+            m_config.ssr_dataset_roughness_min   = Max(0.0f, Min(m_config.ssr_dataset_roughness_min, 1.0f));
+            m_config.ssr_dataset_roughness_max =
+                Max(m_config.ssr_dataset_roughness_min, Min(m_config.ssr_dataset_roughness_max, 1.0f));
+            m_config.ssr_dataset_camera_position_ratio =
+                Max(0.0f, Min(m_config.ssr_dataset_camera_position_ratio, 0.1f));
+
             if (!m_config.ssr_sequence_is_recording) {
                 ImGui::BeginDisabled(m_config.ssr_sequence_is_capturing);
                 if (ImGui::Button("Record Camera Sequence")) {
@@ -653,7 +738,9 @@ void RasterUI::ShowConfig() {
                     static_cast<float>(m_config.ssr_sequence_capture_frame) /
                     static_cast<float>(Max(m_config.ssr_sequence_recorded_frames, 1));
                 const std::string sequence_progress_text = std::format(
-                    "frame {} / {}, GT {} / {} spp",
+                    "variation {} / {}, frame {} / {}, GT {} / {} spp",
+                    m_config.ssr_sequence_capture_variation,
+                    m_config.ssr_dataset_randomization_enabled ? m_config.ssr_dataset_variation_count : 1,
                     m_config.ssr_sequence_capture_frame,
                     m_config.ssr_sequence_recorded_frames,
                     m_config.ssr_gt_accumulated_spp,

@@ -148,13 +148,13 @@ struct RasterConfig {
     // MARK: Geometry
 
     bool  geometry_enable_alpha_test             = true;
-    float geometry_alpha_test_blend_pixel_cutoff = 0.5f;  // 当AlphaMode为BLEND时，低于该值的像素会被丢弃
-    bool  enable_frustum_culling                 = true;  // GPU视锥剔除
-    bool  enable_occlusion_culling               = true;  // GPU Hi-Z遮挡剔除
-    float cluster_lod_error_threshold            = 1.0f;  // Cluster LOD 屏幕空间误差阈值（像素）
-    int   force_lod_level                        = -1;    // 强制 LOD 层级（-1=auto, 0=leaf, 1+=简化层级）
+    float geometry_alpha_test_blend_pixel_cutoff = 0.5f; // 当AlphaMode为BLEND时，低于该值的像素会被丢弃
+    bool  enable_frustum_culling                 = true; // GPU视锥剔除
+    bool  enable_occlusion_culling               = true; // GPU Hi-Z遮挡剔除
+    float cluster_lod_error_threshold            = 1.0f; // Cluster LOD 屏幕空间误差阈值（像素）
+    int   force_lod_level                        = -1;   // 强制 LOD 层级（-1=auto, 0=leaf, 1+=简化层级）
     // Debug 可视化模式：0=关闭，1=Cluster ID，2=frac(UV)，3=顶点法线
-    int   geometry_debug_visualization           = 0;
+    int geometry_debug_visualization = 0;
 
     // MARK: Culling Statistics (只读，由GPU更新)
     struct CullingStats {
@@ -260,34 +260,48 @@ struct RasterConfig {
     float ssdo_max_distance       = 0.5f;
 
     // MARK: SSR
-    bool  ssr_is_ssr_enabled             = false;
-    int   ssr_sample_count               = 32;
-    bool  ssr_is_enable_jitter           = true;
-    bool  ssr_is_force_ground_enable_ssr = true;
-    float ssr_roughness_threshold        = 0.5;
-    float ssr_metallic_threshold         = 0.5;
-    float ssr_step_base                  = 0.025;
-    bool          ssr_is_composite_enabled = true;
-    ESsrDebugView ssr_debug_view           = ESsrDebugView::NONE;
-    bool          ssr_export_requested     = false;
-    bool          ssr_gt_generation_requested = false;
-    bool          ssr_gt_cancel_requested     = false;
-    bool          ssr_gt_is_generating        = false;
-    bool          ssr_gt_is_ready             = false;
-    int           ssr_gt_target_spp           = 2048;
-    int           ssr_gt_samples_per_frame    = 1;
-    uint32_t      ssr_gt_accumulated_spp      = 0;
-    float         ssr_gt_preview_exposure     = 32.0f;
-    bool          ssr_sequence_record_requested = false;
+    bool          ssr_is_ssr_enabled                 = false;
+    int           ssr_sample_count                   = 32;
+    bool          ssr_is_enable_jitter               = true;
+    bool          ssr_is_force_ground_enable_ssr     = true;
+    float         ssr_roughness_threshold            = 0.5;
+    float         ssr_metallic_threshold             = 0.5;
+    float         ssr_step_base                      = 0.025;
+    bool          ssr_is_composite_enabled           = true;
+    ESsrDebugView ssr_debug_view                     = ESsrDebugView::NONE;
+    bool          ssr_export_requested               = false;
+    bool          ssr_gt_generation_requested        = false;
+    bool          ssr_gt_cancel_requested            = false;
+    bool          ssr_gt_is_generating               = false;
+    bool          ssr_gt_is_ready                    = false;
+    int           ssr_gt_target_spp                  = 2048;
+    int           ssr_gt_samples_per_frame           = 1;
+    uint32_t      ssr_gt_accumulated_spp             = 0;
+    float         ssr_gt_preview_exposure            = 32.0f;
+    bool          ssr_sequence_record_requested      = false;
     bool          ssr_sequence_stop_record_requested = false;
-    bool          ssr_sequence_capture_requested = false;
-    bool          ssr_sequence_cancel_requested = false;
-    bool          ssr_sequence_is_recording = false;
-    bool          ssr_sequence_is_capturing = false;
-    int           ssr_sequence_target_frames = 10;
-    int           ssr_sequence_record_stride = 4;
-    int           ssr_sequence_recorded_frames = 0;
-    int           ssr_sequence_capture_frame = 0;
+    bool          ssr_sequence_capture_requested     = false;
+    bool          ssr_sequence_cancel_requested      = false;
+    bool          ssr_sequence_is_recording          = false;
+    bool          ssr_sequence_is_capturing          = false;
+    int           ssr_sequence_target_frames         = 10;
+    int           ssr_sequence_record_stride         = 4;
+    int           ssr_sequence_recorded_frames       = 0;
+    int           ssr_sequence_capture_frame         = 0;
+    int           ssr_sequence_capture_variation     = 0;
+    bool          ssr_dataset_randomization_enabled  = false;
+    int           ssr_dataset_random_seed            = 1337;
+    int           ssr_dataset_variation_count        = 4;
+    bool          ssr_dataset_randomize_base_color   = true;
+    bool          ssr_dataset_randomize_roughness    = true;
+    bool          ssr_dataset_randomize_camera       = true;
+    float         ssr_dataset_roughness_min          = 0.05f;
+    float         ssr_dataset_roughness_max          = 0.45f;
+    float         ssr_dataset_ground_roughness_override = -1.0f;
+    float         ssr_dataset_camera_position_ratio  = 0.005f;
+    float         ssr_dataset_camera_yaw_degrees     = 5.0f;
+    float         ssr_dataset_camera_pitch_degrees   = 3.0f;
+    float         ssr_dataset_camera_fov_degrees     = 3.0f;
 
     // MARK: Bloom
     bool bloom_enabled = true;

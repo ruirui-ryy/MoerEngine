@@ -107,6 +107,7 @@ public:
         param.ssr_is_ssr_enabled             = ui_config.ssr_is_ssr_enabled ? 1u : 0u;
         param.ssr_is_composite_enabled       = ui_config.ssr_is_composite_enabled ? 1u : 0u;
         param.ssr_debug_view                 = static_cast<uint>(ui_config.ssr_debug_view);
+        param.ssr_ground_roughness_override  = ui_config.ssr_dataset_ground_roughness_override;
         param.color_tex                      = input_image.hdl;
         param.normal_tex                     = context.textures.normal.hdl;
         param.depth_tex                      = context.textures.depth_linear_sampler.hdl;

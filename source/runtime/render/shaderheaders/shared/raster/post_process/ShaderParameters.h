@@ -158,6 +158,7 @@ struct SsrPipelineBindlessParam {
     uint  ssr_is_composite_enabled;
     uint  ssr_debug_view;
 
+    float ssr_ground_roughness_override;
     uint  color_tex;
     uint  normal_tex;
     uint  depth_tex;
@@ -209,7 +210,7 @@ struct SsrGroundTruthParam {
     float preview_exposure;
 
     float3 environment_scale;
-    uint   padding0;
+    float  ground_roughness_override;
 };
 
 #ifdef __cplusplus

@@ -44,8 +44,12 @@ bool IsFinite3(float3 value) {
     return !any(isnan(value)) && !any(isinf(value));
 }
 
+bool IsForcedGroundPixel(float3 normal) {
+    return param.force_ground_enable_ssr != 0 && normal.y + 0.001 >= 1.0;
+}
+
 bool IsReflectiveTrainingPixel(float3 normal, float2 metallic_roughness) {
-    if (param.force_ground_enable_ssr != 0 && normal.y + 0.001 >= 1.0) {
+    if (IsForcedGroundPixel(normal)) {
         return true;
     }
     return metallic_roughness.x >= param.metallic_threshold
@@ -379,6 +383,7 @@ void main(uint2 pixel_position : SV_DispatchThreadID) {
         return;
     }
 
+    bool forced_ground = IsForcedGroundPixel(normal);
     if (!IsReflectiveTrainingPixel(normal, metallic_roughness)) {
         rw_accumulation[pixel_position] = 0.0;
         rw_ground_truth[pixel_position] = 0.0;
@@ -387,6 +392,10 @@ void main(uint2 pixel_position : SV_DispatchThreadID) {
     }
 
     normal = normalize(normal);
+    float primary_roughness =
+        forced_ground && param.ground_roughness_override >= 0.0
+        ? saturate(param.ground_roughness_override)
+        : metallic_roughness.y;
     float3 primary_position = WorldPosFromDepth(depth, uv, lighting_data.clip2world);
     float3 view_direction = normalize(lighting_data.camera_position - primary_position);
 
@@ -405,7 +414,7 @@ void main(uint2 pixel_position : SV_DispatchThreadID) {
         float3 direction = SampleGgxReflection(
             normal,
             view_direction,
-            metallic_roughness.y,
+            primary_roughness,
             random_uv
         );
         accumulation.a += 1.0;
@@ -424,7 +433,7 @@ void main(uint2 pixel_position : SV_DispatchThreadID) {
                 direction,
                 base_color,
                 metallic_roughness.x,
-                metallic_roughness.y
+                primary_roughness
             );
             accumulation.rgb += sample_radiance * sample_weight;
         }

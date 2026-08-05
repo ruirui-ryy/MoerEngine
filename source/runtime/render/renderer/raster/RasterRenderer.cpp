@@ -15,12 +15,13 @@
 #include "RtaoDenoiserPass.h"
 #include "ShadowDepthPass.h"
 #include "SkyboxPass.h"
-#include "SsrPass.h"
 #include "SsrGroundTruthPass.h"
+#include "SsrPass.h"
 #include "TonemappingPass.h"
 #include "config/ConfigManager.h"
 #include "debug/RenderDocApi.h"
 #include "misc/ScopedLogTimer.h"
+#include "scene/LogicalComponents.h"
 #include "scene/testcase/SceneTestCaseDispatcher.h"
 #include "scene/testcase/SceneTestCaseRunner.h"
 #include "taskgraph/TaskGraph.h"
@@ -30,8 +31,9 @@
 #include <chrono>
 #include <cmath>
 #include <filesystem>
-#include <fstream>
 #include <format>
+#include <fstream>
+#include <random>
 #include <string_view>
 #include <utility>
 
@@ -50,11 +52,10 @@ float GetElapsedTimeSeconds() {
 }
 
 uint64 MakeSsrSequenceId() {
-    return static_cast<uint64>(
-        std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::system_clock::now().time_since_epoch()
-        ).count()
-    );
+    return static_cast<uint64>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   std::chrono::system_clock::now().time_since_epoch()
+    )
+                                   .count());
 }
 
 } // namespace
@@ -75,17 +76,37 @@ struct SsrCameraPose {
     float    far_clip;
 };
 
+struct SsrMaterialRandomization {
+    entt::entity entity                   = entt::null;
+    float4       original_albedo_factor   = float4(1.0f);
+    float4       randomized_albedo_factor = float4(1.0f);
+};
+
+struct SsrDatasetRandomization {
+    bool                            enabled                = false;
+    uint32                          seed                   = 0;
+    uint                            variation_index        = 0;
+    uint                            variation_count        = 1;
+    float3                          camera_position_offset = float3(0.0f);
+    float                           camera_yaw_offset      = 0.0f;
+    float                           camera_pitch_offset    = 0.0f;
+    float                           camera_fov_offset          = 0.0f;
+    float                           ground_roughness_override = -1.0f;
+    Array<SsrMaterialRandomization> materials;
+};
+
 struct SsrDatasetReadback {
-    std::filesystem::path output_directory;
-    uint2                 resolution;
-    uint64                frame_index;
-    uint                  ground_truth_spp;
-    bool                  history_valid = false;
-    bool                  is_sequence_frame = false;
-    uint                  sequence_frame_index = 0;
-    uint                  sequence_length = 0;
-    SsrCameraPose         camera_pose{};
-    Array<SsrExportTensor> tensors;
+    std::filesystem::path   output_directory;
+    uint2                   resolution;
+    uint64                  frame_index;
+    uint                    ground_truth_spp;
+    bool                    history_valid        = false;
+    bool                    is_sequence_frame    = false;
+    uint                    sequence_frame_index = 0;
+    uint                    sequence_length      = 0;
+    SsrCameraPose           camera_pose{};
+    SsrDatasetRandomization randomization{};
+    Array<SsrExportTensor>  tensors;
 };
 
 namespace {
@@ -104,38 +125,203 @@ SsrCameraPose CaptureSsrCameraPose(const Camera& camera) {
 
 bool SsrCameraPosesNearlyEqual(const SsrCameraPose& lhs, const SsrCameraPose& rhs) {
     constexpr float position_epsilon = 1e-5f;
-    constexpr float angle_epsilon = 1e-4f;
-    return
-        std::abs(lhs.position.x - rhs.position.x) <= position_epsilon
-        && std::abs(lhs.position.y - rhs.position.y) <= position_epsilon
-        && std::abs(lhs.position.z - rhs.position.z) <= position_epsilon
-        && std::abs(lhs.yaw - rhs.yaw) <= angle_epsilon
-        && std::abs(lhs.pitch - rhs.pitch) <= angle_epsilon
-        && std::abs(lhs.fov - rhs.fov) <= angle_epsilon;
+    constexpr float angle_epsilon    = 1e-4f;
+    return std::abs(lhs.position.x - rhs.position.x) <= position_epsilon &&
+           std::abs(lhs.position.y - rhs.position.y) <= position_epsilon &&
+           std::abs(lhs.position.z - rhs.position.z) <= position_epsilon &&
+           std::abs(lhs.yaw - rhs.yaw) <= angle_epsilon && std::abs(lhs.pitch - rhs.pitch) <= angle_epsilon &&
+           std::abs(lhs.fov - rhs.fov) <= angle_epsilon;
 }
 
 void ApplySsrCameraPose(Camera& camera, const SsrCameraPose& pose) {
     camera.Initialize(
-        pose.position,
-        pose.yaw,
-        pose.pitch,
-        pose.fov,
-        pose.aspect_ratio,
-        pose.near_clip,
-        pose.far_clip
+        pose.position, pose.yaw, pose.pitch, pose.fov, pose.aspect_ratio, pose.near_clip, pose.far_clip
     );
 }
 
+float RandomFloat(std::mt19937& rng, float minimum, float maximum) {
+    return std::uniform_real_distribution<float>(minimum, maximum)(rng);
+}
+
+float3 HsvToRgb(float hue, float saturation, float value) {
+    const float scaled_hue = hue * 6.0f;
+    const int   sector     = static_cast<int>(std::floor(scaled_hue)) % 6;
+    const float fraction   = scaled_hue - std::floor(scaled_hue);
+    const float p          = value * (1.0f - saturation);
+    const float q          = value * (1.0f - saturation * fraction);
+    const float t          = value * (1.0f - saturation * (1.0f - fraction));
+    switch (sector) {
+        case 0:
+            return float3(value, t, p);
+        case 1:
+            return float3(q, value, p);
+        case 2:
+            return float3(p, value, t);
+        case 3:
+            return float3(p, q, value);
+        case 4:
+            return float3(t, p, value);
+        default:
+            return float3(value, p, q);
+    }
+}
+
+float SampleStratifiedRoughness(std::mt19937& rng, float minimum, float maximum) {
+    const float range      = std::max(maximum - minimum, 0.0f);
+    const float selector   = RandomFloat(rng, 0.0f, 1.0f);
+    float       normalized = 0.0f;
+    if (selector < 0.35f) {
+        normalized = RandomFloat(rng, 0.0f, 0.25f);
+    } else if (selector < 0.75f) {
+        normalized = RandomFloat(rng, 0.25f, 0.625f);
+    } else {
+        normalized = RandomFloat(rng, 0.625f, 1.0f);
+    }
+    return minimum + normalized * range;
+}
+
+bool IsEligibleSsrRandomizationMaterial(const ecs::CMaterial& material) {
+    constexpr float emissive_epsilon = 1e-6f;
+    const float     emissive_energy  = material.emissive_factor.x * material.emissive_factor.x +
+                                       material.emissive_factor.y * material.emissive_factor.y +
+                                       material.emissive_factor.z * material.emissive_factor.z;
+    return material.alpha_mode == EAlphaMode::Opaque && emissive_energy <= emissive_epsilon;
+}
+
+Array<SsrMaterialRandomization> CaptureSsrRandomizableMaterials(Scene& scene) {
+    Array<SsrMaterialRandomization> snapshots;
+    auto&                           registry = scene.r();
+    snapshots.reserve(registry.view<const ecs::CMaterial>().size());
+    registry.view<const ecs::CMaterial>().each([&](entt::entity entity, const ecs::CMaterial& material) {
+        if (!IsEligibleSsrRandomizationMaterial(material)) {
+            return;
+        }
+        snapshots.push_back({
+            .entity                      = entity,
+            .original_albedo_factor      = material.albedo_factor,
+            .randomized_albedo_factor    = material.albedo_factor,
+        });
+    });
+    return snapshots;
+}
+
+float GetSsrSceneDiagonal(const Scene& scene) {
+    const entt::entity root = scene.GetRootNodeEntity();
+    if (scene.IsValidNodeEntity(root)) {
+        const auto& node = scene.GetNode(root);
+        if (node.d_aabb.IsValid()) {
+            return std::max(Lengthf(node.d_aabb.GetExtent()), 1.0f);
+        }
+    }
+    return 1.0f;
+}
+
+SsrDatasetRandomization ApplySsrDatasetRandomization(
+    Scene&                                 scene,
+    const RasterConfig&                    config,
+    const Array<SsrMaterialRandomization>& originals,
+    uint                                   variation_index,
+    uint                                   variation_count
+) {
+    SsrDatasetRandomization result;
+    result.enabled         = config.ssr_dataset_randomization_enabled;
+    result.seed            = static_cast<uint32>(config.ssr_dataset_random_seed) +
+                             static_cast<uint32>(variation_index) * 0x9e3779b9u;
+    result.variation_index = variation_index;
+    result.variation_count = variation_count;
+    result.materials       = originals;
+    if (!result.enabled) {
+        return result;
+    }
+
+    std::mt19937 rng(result.seed);
+    const float  roughness_min = std::clamp(config.ssr_dataset_roughness_min, 0.0f, 1.0f);
+    const float  roughness_max = std::clamp(config.ssr_dataset_roughness_max, roughness_min, 1.0f);
+    if (config.ssr_dataset_randomize_roughness && config.ssr_is_force_ground_enable_ssr) {
+        result.ground_roughness_override =
+            SampleStratifiedRoughness(rng, roughness_min, roughness_max);
+    }
+
+    for (SsrMaterialRandomization& entry : result.materials) {
+        if (config.ssr_dataset_randomize_base_color) {
+            const float3 tint = HsvToRgb(
+                RandomFloat(rng, 0.0f, 1.0f), RandomFloat(rng, 0.25f, 0.85f), RandomFloat(rng, 0.65f, 1.0f)
+            );
+            entry.randomized_albedo_factor = float4(tint.x, tint.y, tint.z, entry.original_albedo_factor.w);
+        }
+        if (config.ssr_dataset_randomize_base_color) {
+            scene.Patch<ecs::CMaterial>(entry.entity, [&](ecs::CMaterial& material) {
+                material.albedo_factor = entry.randomized_albedo_factor;
+            });
+        }
+    }
+
+    if (config.ssr_dataset_randomize_camera) {
+        const float position_radius =
+            GetSsrSceneDiagonal(scene) * std::clamp(config.ssr_dataset_camera_position_ratio, 0.0f, 0.1f);
+        result.camera_position_offset = float3(
+            RandomFloat(rng, -position_radius, position_radius),
+            RandomFloat(rng, -position_radius, position_radius),
+            RandomFloat(rng, -position_radius, position_radius)
+        );
+        result.camera_yaw_offset = RandomFloat(
+            rng,
+            -std::abs(config.ssr_dataset_camera_yaw_degrees),
+            std::abs(config.ssr_dataset_camera_yaw_degrees)
+        );
+        result.camera_pitch_offset = RandomFloat(
+            rng,
+            -std::abs(config.ssr_dataset_camera_pitch_degrees),
+            std::abs(config.ssr_dataset_camera_pitch_degrees)
+        );
+        result.camera_fov_offset = RandomFloat(
+            rng,
+            -std::abs(config.ssr_dataset_camera_fov_degrees),
+            std::abs(config.ssr_dataset_camera_fov_degrees)
+        );
+    }
+    return result;
+}
+
+Array<SsrCameraPose> ApplySsrCameraRandomization(
+    const Array<SsrCameraPose>&    source,
+    const SsrDatasetRandomization& randomization
+) {
+    Array<SsrCameraPose> result = source;
+    if (!randomization.enabled) {
+        return result;
+    }
+    for (SsrCameraPose& pose : result) {
+        pose.position += randomization.camera_position_offset;
+        pose.yaw += randomization.camera_yaw_offset;
+        pose.pitch = std::clamp(pose.pitch + randomization.camera_pitch_offset, -89.0f, 89.0f);
+        pose.fov   = std::clamp(pose.fov + randomization.camera_fov_offset, 20.0f, 100.0f);
+    }
+    return result;
+}
+
+void RestoreSsrDatasetMaterials(Scene& scene, const Array<SsrMaterialRandomization>& originals) {
+    auto& registry = scene.r();
+    for (const SsrMaterialRandomization& entry : originals) {
+        if (!registry.valid(entry.entity) || !registry.all_of<ecs::CMaterial>(entry.entity)) {
+            continue;
+        }
+        scene.Patch<ecs::CMaterial>(entry.entity, [&](ecs::CMaterial& material) {
+            material.albedo_factor = entry.original_albedo_factor;
+        });
+    }
+}
+
 void EnqueueSsrTextureReadback(
-    RasterContext&                        context,
+    RasterContext&                       context,
     const SharedPtr<SsrDatasetReadback>& readback,
-    std::string                           name,
-    std::string                           channels_json,
-    const TextureWithHandle&              texture
+    std::string                          name,
+    std::string                          channels_json,
+    const TextureWithHandle&             texture
 ) {
     SsrExportTensor& tensor = readback->tensors.emplace_back();
-    tensor.name = std::move(name);
-    tensor.channels_json = std::move(channels_json);
+    tensor.name             = std::move(name);
+    tensor.channels_json    = std::move(channels_json);
     tensor.data.resize(texture.tex->GetMipByteSize(0));
     context.cmd_list.CopyFrom(
         texture.tex->GetView(),
@@ -144,10 +330,7 @@ void EnqueueSsrTextureReadback(
     );
 }
 
-void EnqueueSsrInputReadbacks(
-    RasterContext&                        context,
-    const SharedPtr<SsrDatasetReadback>& readback
-) {
+void EnqueueSsrInputReadbacks(RasterContext& context, const SharedPtr<SsrDatasetReadback>& readback) {
     EnqueueSsrTextureReadback(
         context,
         readback,
@@ -199,10 +382,7 @@ void EnqueueSsrInputReadbacks(
     );
 }
 
-void EnqueueSsrGroundTruthReadback(
-    RasterContext&                        context,
-    const SharedPtr<SsrDatasetReadback>& readback
-) {
+void EnqueueSsrGroundTruthReadback(RasterContext& context, const SharedPtr<SsrDatasetReadback>& readback) {
     EnqueueSsrTextureReadback(
         context,
         readback,
@@ -212,10 +392,7 @@ void EnqueueSsrGroundTruthReadback(
     );
 }
 
-void ScheduleSsrDatasetWrite(
-    RasterContext&                        context,
-    const SharedPtr<SsrDatasetReadback>& readback
-) {
+void ScheduleSsrDatasetWrite(RasterContext& context, const SharedPtr<SsrDatasetReadback>& readback) {
     context.cmd_list.AddCallback([readback]() {
         LambdaTask::Create([readback]() {
             std::error_code error;
@@ -230,10 +407,7 @@ void ScheduleSsrDatasetWrite(
             }
 
             for (const SsrExportTensor& tensor : readback->tensors) {
-                std::ofstream output(
-                    readback->output_directory / (tensor.name + ".bin"),
-                    std::ios::binary
-                );
+                std::ofstream output(readback->output_directory / (tensor.name + ".bin"), std::ios::binary);
                 if (!output) {
                     LOG_ERROR("Failed to export SSR tensor '{}'.", tensor.name);
                     return;
@@ -250,61 +424,60 @@ void ScheduleSsrDatasetWrite(
                 return;
             }
 
-            metadata
-                << "{\n"
-                << "  \"width\": " << readback->resolution.x << ",\n"
-                << "  \"height\": " << readback->resolution.y << ",\n"
-                << "  \"frame_index\": " << readback->frame_index << ",\n"
-                << "  \"history_valid\": "
-                << (readback->history_valid ? "true" : "false") << ",\n";
+            metadata << "{\n"
+                     << "  \"width\": " << readback->resolution.x << ",\n"
+                     << "  \"height\": " << readback->resolution.y << ",\n"
+                     << "  \"frame_index\": " << readback->frame_index << ",\n"
+                     << "  \"history_valid\": " << (readback->history_valid ? "true" : "false") << ",\n";
             if (readback->is_sequence_frame) {
-                metadata
-                    << "  \"sequence_frame_index\": " << readback->sequence_frame_index << ",\n"
-                    << "  \"sequence_length\": " << readback->sequence_length << ",\n"
-                    << "  \"camera\": {\n"
-                    << "    \"position\": ["
-                    << readback->camera_pose.position.x << ", "
-                    << readback->camera_pose.position.y << ", "
-                    << readback->camera_pose.position.z << "],\n"
-                    << "    \"yaw\": " << readback->camera_pose.yaw << ",\n"
-                    << "    \"pitch\": " << readback->camera_pose.pitch << ",\n"
-                    << "    \"fov\": " << readback->camera_pose.fov << ",\n"
-                    << "    \"aspect_ratio\": " << readback->camera_pose.aspect_ratio << ",\n"
-                    << "    \"near_clip\": " << readback->camera_pose.near_clip << ",\n"
-                    << "    \"far_clip\": " << readback->camera_pose.far_clip << "\n"
-                    << "  },\n";
+                metadata << "  \"sequence_frame_index\": " << readback->sequence_frame_index << ",\n"
+                         << "  \"sequence_length\": " << readback->sequence_length << ",\n"
+                         << "  \"camera\": {\n"
+                         << "    \"position\": [" << readback->camera_pose.position.x << ", "
+                         << readback->camera_pose.position.y << ", " << readback->camera_pose.position.z
+                         << "],\n"
+                         << "    \"yaw\": " << readback->camera_pose.yaw << ",\n"
+                         << "    \"pitch\": " << readback->camera_pose.pitch << ",\n"
+                         << "    \"fov\": " << readback->camera_pose.fov << ",\n"
+                         << "    \"aspect_ratio\": " << readback->camera_pose.aspect_ratio << ",\n"
+                         << "    \"near_clip\": " << readback->camera_pose.near_clip << ",\n"
+                         << "    \"far_clip\": " << readback->camera_pose.far_clip << "\n"
+                         << "  },\n"
+                         << "  \"randomization\": {\n"
+                         << "    \"enabled\": " << (readback->randomization.enabled ? "true" : "false")
+                         << ",\n"
+                         << "    \"seed\": " << readback->randomization.seed << ",\n"
+                         << "    \"variation_index\": " << readback->randomization.variation_index << ",\n"
+                         << "    \"variation_count\": " << readback->randomization.variation_count << ",\n"
+                         << "    \"ground_roughness_override\": "
+                         << readback->randomization.ground_roughness_override << "\n"
+                         << "  },\n";
             }
-            metadata
-                << "  \"layout\": \"HWC\",\n"
-                << "  \"dtype\": \"float16\",\n"
-                << "  \"endianness\": \"little\",\n"
-                << "  \"color_space\": \"linear_hdr\",\n"
-                << "  \"history_source\": \"previous_raw_ssr_radiance\",\n"
-                << "  \"ground_truth_included\": true,\n"
-                << "  \"ground_truth_generator\": \"one_bounce_nee_rt_specular_reference\",\n"
-                << "  \"ground_truth_spp\": " << readback->ground_truth_spp << ",\n"
-                << "  \"ground_truth_component\": \"indirect_specular\",\n"
-                << "  \"ground_truth_denoiser\": \"none\",\n"
-                << "  \"ground_truth_complete\": true,\n"
-                << "  \"ground_truth_paper_equivalent\": false,\n"
-                << "  \"ground_truth_limitations\": "
-                   "\"one specular bounce, opaque geometry, no OptiX denoising\",\n"
-                << "  \"tone_mapping\": \"none\",\n"
-                << "  \"tensors\": [\n";
+            metadata << "  \"layout\": \"HWC\",\n"
+                     << "  \"dtype\": \"float16\",\n"
+                     << "  \"endianness\": \"little\",\n"
+                     << "  \"color_space\": \"linear_hdr\",\n"
+                     << "  \"history_source\": \"previous_raw_ssr_radiance\",\n"
+                     << "  \"ground_truth_included\": true,\n"
+                     << "  \"ground_truth_generator\": \"one_bounce_nee_rt_specular_reference\",\n"
+                     << "  \"ground_truth_spp\": " << readback->ground_truth_spp << ",\n"
+                     << "  \"ground_truth_component\": \"indirect_specular\",\n"
+                     << "  \"ground_truth_denoiser\": \"none\",\n"
+                     << "  \"ground_truth_complete\": true,\n"
+                     << "  \"ground_truth_paper_equivalent\": false,\n"
+                     << "  \"ground_truth_limitations\": "
+                        "\"one specular bounce, opaque geometry, no OptiX denoising\",\n"
+                     << "  \"tone_mapping\": \"none\",\n"
+                     << "  \"tensors\": [\n";
             for (size_t i = 0; i < readback->tensors.size(); i++) {
                 const SsrExportTensor& tensor = readback->tensors[i];
-                metadata
-                    << "    {\"name\":\"" << tensor.name
-                    << "\",\"file\":\"" << tensor.name
-                    << ".bin\",\"channels\":" << tensor.channels_json << "}";
+                metadata << "    {\"name\":\"" << tensor.name << "\",\"file\":\"" << tensor.name
+                         << ".bin\",\"channels\":" << tensor.channels_json << "}";
                 metadata << (i + 1 < readback->tensors.size() ? ",\n" : "\n");
             }
             metadata << "  ]\n}\n";
 
-            LOG_INFO(
-                "Exported SSR training frame to '{}'.",
-                readback->output_directory.generic_string()
-            );
+            LOG_INFO("Exported SSR training frame to '{}'.", readback->output_directory.generic_string());
         }).Dispatch();
     });
 }
@@ -320,16 +493,13 @@ void QueueSsrDatasetExport(
     }
     config.ssr_export_requested = false;
 
-    auto readback = MakeShared<SsrDatasetReadback>();
-    readback->resolution = context.GetResolution();
-    readback->frame_index = frame_index;
+    auto readback              = MakeShared<SsrDatasetReadback>();
+    readback->resolution       = context.GetResolution();
+    readback->frame_index      = frame_index;
     readback->ground_truth_spp = config.ssr_gt_accumulated_spp;
-    readback->history_valid = temporal_output_valid;
-    readback->output_directory =
-        ConfigManager::GetInstance().GetWorkspacePath()
-        / "saved"
-        / "ssr_dataset"
-        / std::format("frame_{:06}", frame_index);
+    readback->history_valid    = temporal_output_valid;
+    readback->output_directory = ConfigManager::GetInstance().GetWorkspacePath() / "saved" / "ssr_dataset" /
+                                 std::format("frame_{:06}", frame_index);
     readback->tensors.reserve(8);
 
     EnqueueSsrInputReadbacks(context, readback);
@@ -338,72 +508,85 @@ void QueueSsrDatasetExport(
 }
 
 void ScheduleSsrSequenceManifestWrite(
-    RasterContext&                context,
-    std::filesystem::path         output_directory,
-    Array<SsrCameraPose>          poses,
-    uint                          ground_truth_spp,
-    uint                          recording_stride
+    RasterContext&          context,
+    std::filesystem::path   output_directory,
+    Array<SsrCameraPose>    poses,
+    uint                    ground_truth_spp,
+    uint                    recording_stride,
+    SsrDatasetRandomization randomization
 ) {
-    context.cmd_list.AddCallback(
-        [
-            output_directory = std::move(output_directory),
-            poses = std::move(poses),
-            ground_truth_spp,
-            recording_stride
-        ]() {
-            LambdaTask::Create(
-                [
-                    output_directory,
-                    poses,
-                    ground_truth_spp,
-                    recording_stride
-                ]() {
-                    std::error_code error;
-                    std::filesystem::create_directories(output_directory, error);
-                    if (error) {
-                        LOG_ERROR(
-                            "Failed to create SSR sequence directory '{}': {}",
-                            output_directory.generic_string(),
-                            error.message()
-                        );
-                        return;
-                    }
+    context.cmd_list.AddCallback([output_directory = std::move(output_directory),
+                                  poses            = std::move(poses),
+                                  ground_truth_spp,
+                                  recording_stride,
+                                  randomization = std::move(randomization)]() {
+        LambdaTask::Create([output_directory, poses, ground_truth_spp, recording_stride, randomization]() {
+            std::error_code error;
+            std::filesystem::create_directories(output_directory, error);
+            if (error) {
+                LOG_ERROR(
+                    "Failed to create SSR sequence directory '{}': {}",
+                    output_directory.generic_string(),
+                    error.message()
+                );
+                return;
+            }
 
-                    std::ofstream manifest(output_directory / "sequence.json");
-                    if (!manifest) {
-                        LOG_ERROR("Failed to export SSR sequence manifest.");
-                        return;
-                    }
+            std::ofstream manifest(output_directory / "sequence.json");
+            if (!manifest) {
+                LOG_ERROR("Failed to export SSR sequence manifest.");
+                return;
+            }
 
-                    manifest
-                        << "{\n"
-                        << "  \"format\": \"moer_ssr_sequence_v1\",\n"
-                        << "  \"frame_count\": " << poses.size() << ",\n"
-                        << "  \"recording_stride\": " << recording_stride << ",\n"
-                        << "  \"ground_truth_spp\": " << ground_truth_spp << ",\n"
-                        << "  \"first_frame_history_valid\": false,\n"
-                        << "  \"frames\": [\n";
-                    for (size_t i = 0; i < poses.size(); ++i) {
-                        const auto& pose = poses[i];
-                        manifest
-                            << "    {\"index\":" << i
-                            << ",\"directory\":\"" << std::format("frame_{:04}", i)
-                            << "\",\"position\":["
-                            << pose.position.x << "," << pose.position.y << ","
-                            << pose.position.z << "],\"yaw\":" << pose.yaw
-                            << ",\"pitch\":" << pose.pitch << "}";
-                        manifest << (i + 1 < poses.size() ? ",\n" : "\n");
-                    }
-                    manifest << "  ]\n}\n";
+            manifest << "{\n"
+                     << "  \"format\": \"moer_ssr_sequence_v1\",\n"
+                     << "  \"frame_count\": " << poses.size() << ",\n"
+                     << "  \"recording_stride\": " << recording_stride << ",\n"
+                     << "  \"ground_truth_spp\": " << ground_truth_spp << ",\n"
+                     << "  \"first_frame_history_valid\": false,\n"
+                     << "  \"randomization\": {\n"
+                     << "    \"enabled\": " << (randomization.enabled ? "true" : "false") << ",\n"
+                     << "    \"seed\": " << randomization.seed << ",\n"
+                     << "    \"variation_index\": " << randomization.variation_index << ",\n"
+                     << "    \"variation_count\": " << randomization.variation_count << ",\n"
+                     << "    \"camera_position_offset\": [" << randomization.camera_position_offset.x << ","
+                     << randomization.camera_position_offset.y << ","
+                     << randomization.camera_position_offset.z << "],\n"
+                     << "    \"camera_yaw_offset\": " << randomization.camera_yaw_offset << ",\n"
+                     << "    \"camera_pitch_offset\": " << randomization.camera_pitch_offset << ",\n"
+                     << "    \"camera_fov_offset\": " << randomization.camera_fov_offset << ",\n"
+                     << "    \"ground_roughness_override\": "
+                     << randomization.ground_roughness_override << ",\n"
+                     << "    \"materials\": [\n";
+            for (size_t i = 0; i < randomization.materials.size(); ++i) {
+                const auto& material = randomization.materials[i];
+                manifest << "      {\"entity\":" << entt::to_integral(material.entity)
+                         << ",\"original_base_color\":[" << material.original_albedo_factor.x << ","
+                         << material.original_albedo_factor.y << "," << material.original_albedo_factor.z
+                         << "," << material.original_albedo_factor.w << "]"
+                         << ",\"randomized_base_color\":[" << material.randomized_albedo_factor.x << ","
+                         << material.randomized_albedo_factor.y << "," << material.randomized_albedo_factor.z
+                         << "," << material.randomized_albedo_factor.w << "]}";
+                manifest << (i + 1 < randomization.materials.size() ? ",\n" : "\n");
+            }
+            manifest << "    ]\n"
+                     << "  },\n"
+                     << "  \"frames\": [\n";
+            for (size_t i = 0; i < poses.size(); ++i) {
+                const auto& pose = poses[i];
+                manifest << "    {\"index\":" << i << ",\"directory\":\"" << std::format("frame_{:04}", i)
+                         << "\",\"position\":[" << pose.position.x << "," << pose.position.y << ","
+                         << pose.position.z << "],\"yaw\":" << pose.yaw << ",\"pitch\":" << pose.pitch << "}";
+                manifest << (i + 1 < poses.size() ? ",\n" : "\n");
+            }
+            manifest << "  ]\n}\n";
 
-                    LOG_INFO(
-                        "Exported SSR sequence manifest to '{}'.",
-                        (output_directory / "sequence.json").generic_string()
-                    );
-                }
-            ).Dispatch();
-        }
-    );
+            LOG_INFO(
+                "Exported SSR sequence manifest to '{}'.",
+                (output_directory / "sequence.json").generic_string()
+            );
+        }).Dispatch();
+    });
 }
 
 } // namespace
@@ -413,20 +596,29 @@ public:
     enum class Phase {
         IDLE,
         RECORDING,
+        APPLY_RANDOMIZATION,
+        WAIT_RANDOMIZATION_UPLOAD,
         APPLY_POSE,
         ACCUMULATING_GT,
+        RESTORE_MATERIALS,
+        WAIT_MATERIAL_RESTORE,
         RESTORE_CAMERA,
     };
 
-    Phase                         phase = Phase::IDLE;
-    Array<SsrCameraPose>          poses;
-    SsrCameraPose                 recording_anchor{};
-    bool                          recording_started = false;
-    uint                          record_stride_counter = 0;
-    uint                          capture_index = 0;
-    std::filesystem::path         output_directory;
-    SsrCameraPose                 original_camera{};
-    SharedPtr<SsrDatasetReadback> current_readback;
+    Phase                           phase = Phase::IDLE;
+    Array<SsrCameraPose>            poses;
+    Array<SsrCameraPose>            recorded_poses;
+    SsrCameraPose                   recording_anchor{};
+    bool                            recording_started     = false;
+    uint                            record_stride_counter = 0;
+    uint                            capture_index         = 0;
+    std::filesystem::path           output_directory;
+    SsrCameraPose                   original_camera{};
+    Array<SsrMaterialRandomization> original_materials;
+    SsrDatasetRandomization         active_randomization{};
+    uint                            variation_index = 0;
+    uint                            variation_count = 1;
+    SharedPtr<SsrDatasetReadback>   current_readback;
 };
 
 RasterRenderer::RasterRenderer(
@@ -681,6 +873,7 @@ bool RasterRenderer::RunSingle(const SharedPtr<EditorConfig> editor_config, cons
         camera.Tick(editor_config);
 
         auto& sequence_capture                   = *ssr_sequence_capture;
+        bool  sequence_expected_material_update  = false;
         raster_config.ssr_sequence_target_frames = std::max(raster_config.ssr_sequence_target_frames, 1);
         raster_config.ssr_sequence_record_stride = std::max(raster_config.ssr_sequence_record_stride, 1);
 
@@ -697,31 +890,40 @@ bool RasterRenderer::RunSingle(const SharedPtr<EditorConfig> editor_config, cons
 
         if (raster_config.ssr_sequence_cancel_requested) {
             raster_config.ssr_sequence_cancel_requested = false;
-            if (sequence_capture.phase == SsrSequenceCaptureState::Phase::APPLY_POSE ||
-                sequence_capture.phase == SsrSequenceCaptureState::Phase::ACCUMULATING_GT ||
-                sequence_capture.phase == SsrSequenceCaptureState::Phase::RESTORE_CAMERA) {
+            if (raster_config.ssr_sequence_is_capturing) {
                 ApplySsrCameraPose(camera, sequence_capture.original_camera);
+                RestoreSsrDatasetMaterials(scene, sequence_capture.original_materials);
+                if (!sequence_capture.recorded_poses.empty()) {
+                    sequence_capture.poses = sequence_capture.recorded_poses;
+                }
                 ssr_ground_truth_pass->Invalidate(raster_config);
             }
             sequence_capture.phase = SsrSequenceCaptureState::Phase::IDLE;
             sequence_capture.current_readback.reset();
-            raster_config.ssr_sequence_is_recording = false;
-            raster_config.ssr_sequence_is_capturing = false;
-            raster_config.ssr_gt_generation_requested = false;
+            sequence_capture.original_materials.clear();
+            sequence_capture.active_randomization        = {};
+            raster_config.ssr_dataset_ground_roughness_override = -1.0f;
+            raster_config.ssr_sequence_is_recording      = false;
+            raster_config.ssr_sequence_is_capturing      = false;
+            raster_config.ssr_sequence_capture_variation = 0;
+            raster_config.ssr_gt_generation_requested    = false;
             LOG_INFO("Cancelled SSR sequence recording/capture.");
         }
 
         if (raster_config.ssr_sequence_record_requested) {
             raster_config.ssr_sequence_record_requested = false;
             sequence_capture.poses.clear();
-            sequence_capture.recording_anchor = CaptureSsrCameraPose(camera);
-            sequence_capture.recording_started = false;
-            sequence_capture.record_stride_counter = 0;
-            sequence_capture.phase = SsrSequenceCaptureState::Phase::RECORDING;
-            raster_config.ssr_sequence_recorded_frames = 0;
-            raster_config.ssr_sequence_capture_frame = 0;
-            raster_config.ssr_sequence_is_recording = true;
-            raster_config.ssr_sequence_is_capturing = false;
+            sequence_capture.recorded_poses.clear();
+            sequence_capture.recording_anchor            = CaptureSsrCameraPose(camera);
+            sequence_capture.recording_started           = false;
+            sequence_capture.record_stride_counter       = 0;
+            sequence_capture.phase                       = SsrSequenceCaptureState::Phase::RECORDING;
+            raster_config.ssr_sequence_recorded_frames   = 0;
+            raster_config.ssr_sequence_capture_frame     = 0;
+            raster_config.ssr_sequence_capture_variation = 0;
+            raster_config.ssr_dataset_ground_roughness_override = -1.0f;
+            raster_config.ssr_sequence_is_recording      = true;
+            raster_config.ssr_sequence_is_capturing      = false;
             LOG_INFO(
                 "Recording {} SSR camera poses with a stride of {} render frames.",
                 raster_config.ssr_sequence_target_frames,
@@ -732,41 +934,30 @@ bool RasterRenderer::RunSingle(const SharedPtr<EditorConfig> editor_config, cons
         if (raster_config.ssr_sequence_stop_record_requested) {
             raster_config.ssr_sequence_stop_record_requested = false;
             if (sequence_capture.phase == SsrSequenceCaptureState::Phase::RECORDING) {
-                sequence_capture.phase = SsrSequenceCaptureState::Phase::IDLE;
+                sequence_capture.phase                  = SsrSequenceCaptureState::Phase::IDLE;
                 raster_config.ssr_sequence_is_recording = false;
             }
         }
 
         if (sequence_capture.phase == SsrSequenceCaptureState::Phase::RECORDING) {
             const SsrCameraPose current_pose = CaptureSsrCameraPose(camera);
-            if (
-                !sequence_capture.recording_started
-                && !SsrCameraPosesNearlyEqual(
-                    current_pose,
-                    sequence_capture.recording_anchor
-                )
-            ) {
-                sequence_capture.recording_started = true;
+            if (!sequence_capture.recording_started &&
+                !SsrCameraPosesNearlyEqual(current_pose, sequence_capture.recording_anchor)) {
+                sequence_capture.recording_started     = true;
                 sequence_capture.record_stride_counter = 0;
             }
-            if (
-                sequence_capture.recording_started
-                && sequence_capture.record_stride_counter == 0
-            ) {
+            if (sequence_capture.recording_started && sequence_capture.record_stride_counter == 0) {
                 sequence_capture.poses.push_back(current_pose);
-                raster_config.ssr_sequence_recorded_frames =
-                    static_cast<int>(sequence_capture.poses.size());
+                raster_config.ssr_sequence_recorded_frames = static_cast<int>(sequence_capture.poses.size());
             }
             if (sequence_capture.recording_started) {
                 sequence_capture.record_stride_counter =
-                    (sequence_capture.record_stride_counter + 1)
-                    % static_cast<uint>(raster_config.ssr_sequence_record_stride);
+                    (sequence_capture.record_stride_counter + 1) %
+                    static_cast<uint>(raster_config.ssr_sequence_record_stride);
             }
-            if (
-                sequence_capture.poses.size()
-                >= static_cast<size_t>(raster_config.ssr_sequence_target_frames)
-            ) {
-                sequence_capture.phase = SsrSequenceCaptureState::Phase::IDLE;
+            if (sequence_capture.poses.size() >=
+                static_cast<size_t>(raster_config.ssr_sequence_target_frames)) {
+                sequence_capture.phase                  = SsrSequenceCaptureState::Phase::IDLE;
                 raster_config.ssr_sequence_is_recording = false;
                 LOG_INFO("Finished recording {} SSR camera poses.", sequence_capture.poses.size());
             }
@@ -774,10 +965,8 @@ bool RasterRenderer::RunSingle(const SharedPtr<EditorConfig> editor_config, cons
 
         if (raster_config.ssr_sequence_capture_requested) {
             raster_config.ssr_sequence_capture_requested = false;
-            const bool can_capture =
-                !sequence_capture.poses.empty()
-                && raster_config.ssr_is_ssr_enabled
-                && raster_config.aa_mode != EAaMode::SMAA_T2X;
+            const bool can_capture = !sequence_capture.poses.empty() && raster_config.ssr_is_ssr_enabled &&
+                                     raster_config.aa_mode != EAaMode::SMAA_T2X;
             if (!can_capture) {
                 LOG_WARNING(
                     "Cannot capture SSR sequence: record at least one pose, enable SSR, "
@@ -785,45 +974,111 @@ bool RasterRenderer::RunSingle(const SharedPtr<EditorConfig> editor_config, cons
                 );
             } else {
                 sequence_capture.original_camera = CaptureSsrCameraPose(camera);
+                sequence_capture.recorded_poses  = sequence_capture.poses;
+                if (
+                    raster_config.ssr_dataset_randomization_enabled &&
+                    raster_config.ssr_dataset_randomize_base_color
+                ) {
+                    sequence_capture.original_materials = CaptureSsrRandomizableMaterials(scene);
+                    if (sequence_capture.original_materials.empty()) {
+                        LOG_WARNING(
+                            "SSR dataset randomization found no opaque, non-emissive materials; "
+                            "ground roughness and camera randomization can still be applied."
+                        );
+                    }
+                } else {
+                    sequence_capture.original_materials.clear();
+                }
+                sequence_capture.variation_index = 0;
+                sequence_capture.variation_count =
+                    raster_config.ssr_dataset_randomization_enabled ?
+                        static_cast<uint>(std::clamp(raster_config.ssr_dataset_variation_count, 1, 64)) :
+                        1u;
                 sequence_capture.capture_index = 0;
-                sequence_capture.output_directory =
-                    ConfigManager::GetInstance().GetWorkspacePath()
-                    / "saved"
-                    / "ssr_dataset"
-                    / std::format("sequence_{:013}", MakeSsrSequenceId());
                 sequence_capture.current_readback.reset();
-                sequence_capture.phase = SsrSequenceCaptureState::Phase::APPLY_POSE;
-                raster_config.ssr_sequence_capture_frame = 0;
-                raster_config.ssr_sequence_is_recording = false;
-                raster_config.ssr_sequence_is_capturing = true;
-                raster_config.ssr_export_requested = false;
+                sequence_capture.phase = SsrSequenceCaptureState::Phase::APPLY_RANDOMIZATION;
+                raster_config.ssr_sequence_capture_frame     = 0;
+                raster_config.ssr_sequence_capture_variation = 0;
+                raster_config.ssr_sequence_is_recording      = false;
+                raster_config.ssr_sequence_is_capturing      = true;
+                raster_config.ssr_export_requested           = false;
                 LOG_INFO(
-                    "Capturing {}-frame SSR sequence to '{}'.",
-                    sequence_capture.poses.size(),
-                    sequence_capture.output_directory.generic_string()
+                    "Capturing {} randomization variation(s) of a {}-frame SSR sequence.",
+                    sequence_capture.variation_count,
+                    sequence_capture.poses.size()
                 );
             }
         }
 
+        if (sequence_capture.phase == SsrSequenceCaptureState::Phase::APPLY_RANDOMIZATION) {
+            sequence_capture.active_randomization = ApplySsrDatasetRandomization(
+                scene,
+                raster_config,
+                sequence_capture.original_materials,
+                sequence_capture.variation_index,
+                sequence_capture.variation_count
+            );
+            raster_config.ssr_dataset_ground_roughness_override =
+                sequence_capture.active_randomization.ground_roughness_override;
+            sequence_capture.poses = ApplySsrCameraRandomization(
+                sequence_capture.recorded_poses, sequence_capture.active_randomization
+            );
+            sequence_capture.output_directory = ConfigManager::GetInstance().GetWorkspacePath() / "saved" /
+                                                "ssr_dataset" /
+                                                std::format("sequence_{:013}", MakeSsrSequenceId());
+            sequence_capture.capture_index    = 0;
+            sequence_capture.current_readback.reset();
+            raster_config.ssr_sequence_capture_frame = 0;
+            raster_config.ssr_sequence_capture_variation =
+                static_cast<int>(sequence_capture.variation_index + 1);
+            ssr_pass->InvalidateHistory();
+            ssr_ground_truth_pass->Invalidate(raster_config);
+
+            const bool material_upload_required = sequence_capture.active_randomization.enabled &&
+                                                  !sequence_capture.original_materials.empty() &&
+                                                  raster_config.ssr_dataset_randomize_base_color;
+            sequence_capture.phase = material_upload_required ?
+                                         SsrSequenceCaptureState::Phase::WAIT_RANDOMIZATION_UPLOAD :
+                                         SsrSequenceCaptureState::Phase::APPLY_POSE;
+            LOG_INFO(
+                "Starting SSR dataset variation {}/{} with seed {} at '{}'.",
+                sequence_capture.variation_index + 1,
+                sequence_capture.variation_count,
+                sequence_capture.active_randomization.seed,
+                sequence_capture.output_directory.generic_string()
+            );
+        } else if (sequence_capture.phase == SsrSequenceCaptureState::Phase::WAIT_RANDOMIZATION_UPLOAD) {
+            sequence_expected_material_update = true;
+            sequence_capture.phase            = SsrSequenceCaptureState::Phase::APPLY_POSE;
+        } else if (sequence_capture.phase == SsrSequenceCaptureState::Phase::RESTORE_MATERIALS) {
+            RestoreSsrDatasetMaterials(scene, sequence_capture.original_materials);
+            sequence_capture.phase = SsrSequenceCaptureState::Phase::WAIT_MATERIAL_RESTORE;
+        } else if (sequence_capture.phase == SsrSequenceCaptureState::Phase::WAIT_MATERIAL_RESTORE) {
+            sequence_expected_material_update = true;
+            sequence_capture.phase            = SsrSequenceCaptureState::Phase::RESTORE_CAMERA;
+        }
+
         if (sequence_capture.phase == SsrSequenceCaptureState::Phase::RESTORE_CAMERA) {
             ApplySsrCameraPose(camera, sequence_capture.original_camera);
-            sequence_capture.phase = SsrSequenceCaptureState::Phase::IDLE;
-            raster_config.ssr_sequence_is_capturing = false;
+            sequence_capture.poses = sequence_capture.recorded_poses;
+            sequence_capture.original_materials.clear();
+            sequence_capture.active_randomization        = {};
+            raster_config.ssr_dataset_ground_roughness_override = -1.0f;
+            sequence_capture.phase                       = SsrSequenceCaptureState::Phase::IDLE;
+            raster_config.ssr_sequence_is_capturing      = false;
+            raster_config.ssr_sequence_capture_variation = 0;
         } else if (
-            sequence_capture.phase == SsrSequenceCaptureState::Phase::APPLY_POSE
-            || sequence_capture.phase == SsrSequenceCaptureState::Phase::ACCUMULATING_GT
+            sequence_capture.phase == SsrSequenceCaptureState::Phase::APPLY_POSE ||
+            sequence_capture.phase == SsrSequenceCaptureState::Phase::ACCUMULATING_GT
         ) {
-            ApplySsrCameraPose(
-                camera,
-                sequence_capture.poses[sequence_capture.capture_index]
-            );
+            ApplySsrCameraPose(camera, sequence_capture.poses[sequence_capture.capture_index]);
             if (sequence_capture.phase == SsrSequenceCaptureState::Phase::APPLY_POSE) {
                 if (sequence_capture.capture_index == 0) {
                     ssr_pass->InvalidateHistory();
                 }
                 ssr_ground_truth_pass->Invalidate(raster_config);
                 raster_config.ssr_gt_generation_requested = true;
-                raster_config.ssr_gt_cancel_requested = false;
+                raster_config.ssr_gt_cancel_requested     = false;
             }
         }
 
@@ -836,12 +1091,24 @@ bool RasterRenderer::RunSingle(const SharedPtr<EditorConfig> editor_config, cons
         }
         if (scene_tick_state) {
             ssr_ground_truth_pass->Invalidate(raster_config);
-            if (raster_config.ssr_sequence_is_capturing) {
+            const bool received_only_expected_material_update =
+                sequence_expected_material_update && scene_tick_state.updated_material &&
+                !scene_tick_state.updated_light && !scene_tick_state.updated_transform &&
+                !scene_tick_state.created_light && !scene_tick_state.created_material &&
+                !scene_tick_state.created_transform && !scene_tick_state.destroyed_light &&
+                !scene_tick_state.rebuilt_mesh && !scene_tick_state.rebuilt_rt_blas;
+            if (raster_config.ssr_sequence_is_capturing && !received_only_expected_material_update) {
                 ApplySsrCameraPose(camera, sequence_capture.original_camera);
+                RestoreSsrDatasetMaterials(scene, sequence_capture.original_materials);
+                sequence_capture.poses = sequence_capture.recorded_poses;
                 sequence_capture.phase = SsrSequenceCaptureState::Phase::IDLE;
                 sequence_capture.current_readback.reset();
-                raster_config.ssr_sequence_is_capturing = false;
-                raster_config.ssr_gt_generation_requested = false;
+                sequence_capture.original_materials.clear();
+                sequence_capture.active_randomization        = {};
+                raster_config.ssr_dataset_ground_roughness_override = -1.0f;
+                raster_config.ssr_sequence_is_capturing      = false;
+                raster_config.ssr_sequence_capture_variation = 0;
+                raster_config.ssr_gt_generation_requested    = false;
                 LOG_WARNING(
                     "Cancelled SSR sequence capture because the scene changed. "
                     "Sequence capture requires static scene geometry and lighting."
@@ -899,25 +1166,20 @@ bool RasterRenderer::RunSingle(const SharedPtr<EditorConfig> editor_config, cons
 
         // - Screen Space Reflection
         processing_image = ssr_pass->Process(raster_context, raster_config, camera, processing_image);
-        ssr_ground_truth_pass->Process(
-            raster_context,
-            raster_config,
-            camera
-        );
+        ssr_ground_truth_pass->Process(raster_context, raster_config, camera);
 
         if (sequence_capture.phase == SsrSequenceCaptureState::Phase::APPLY_POSE) {
-            auto readback = MakeShared<SsrDatasetReadback>();
-            readback->resolution = raster_context.GetResolution();
-            readback->frame_index = time;
-            readback->history_valid = ssr_pass->HasValidTemporalOutput();
-            readback->is_sequence_frame = true;
+            auto readback                  = MakeShared<SsrDatasetReadback>();
+            readback->resolution           = raster_context.GetResolution();
+            readback->frame_index          = time;
+            readback->history_valid        = ssr_pass->HasValidTemporalOutput();
+            readback->is_sequence_frame    = true;
             readback->sequence_frame_index = sequence_capture.capture_index;
-            readback->sequence_length = static_cast<uint>(sequence_capture.poses.size());
-            readback->camera_pose =
-                sequence_capture.poses[sequence_capture.capture_index];
-            readback->output_directory =
-                sequence_capture.output_directory
-                / std::format("frame_{:04}", sequence_capture.capture_index);
+            readback->sequence_length      = static_cast<uint>(sequence_capture.poses.size());
+            readback->camera_pose          = sequence_capture.poses[sequence_capture.capture_index];
+            readback->randomization        = sequence_capture.active_randomization;
+            readback->output_directory     = sequence_capture.output_directory /
+                                             std::format("frame_{:04}", sequence_capture.capture_index);
             readback->tensors.reserve(8);
             EnqueueSsrInputReadbacks(raster_context, readback);
             // The SSR inputs and reprojection maps are copied now, while GT may take many later
@@ -927,15 +1189,12 @@ bool RasterRenderer::RunSingle(const SharedPtr<EditorConfig> editor_config, cons
                 (void)readback;
             });
             sequence_capture.current_readback = std::move(readback);
-            sequence_capture.phase =
-                SsrSequenceCaptureState::Phase::ACCUMULATING_GT;
+            sequence_capture.phase            = SsrSequenceCaptureState::Phase::ACCUMULATING_GT;
         }
 
-        if (
-            sequence_capture.phase == SsrSequenceCaptureState::Phase::ACCUMULATING_GT
-            && raster_config.ssr_gt_is_ready
-        ) {
-            auto readback = sequence_capture.current_readback;
+        if (sequence_capture.phase == SsrSequenceCaptureState::Phase::ACCUMULATING_GT &&
+            raster_config.ssr_gt_is_ready) {
+            auto readback              = sequence_capture.current_readback;
             readback->ground_truth_spp = raster_config.ssr_gt_accumulated_spp;
             EnqueueSsrGroundTruthReadback(raster_context, readback);
             ScheduleSsrDatasetWrite(raster_context, readback);
@@ -949,34 +1208,39 @@ bool RasterRenderer::RunSingle(const SharedPtr<EditorConfig> editor_config, cons
 
             sequence_capture.current_readback.reset();
             ++sequence_capture.capture_index;
-            raster_config.ssr_sequence_capture_frame =
-                static_cast<int>(sequence_capture.capture_index);
+            raster_config.ssr_sequence_capture_frame = static_cast<int>(sequence_capture.capture_index);
             if (sequence_capture.capture_index >= sequence_capture.poses.size()) {
                 ScheduleSsrSequenceManifestWrite(
                     raster_context,
                     sequence_capture.output_directory,
                     sequence_capture.poses,
                     readback->ground_truth_spp,
-                    static_cast<uint>(raster_config.ssr_sequence_record_stride)
+                    static_cast<uint>(raster_config.ssr_sequence_record_stride),
+                    sequence_capture.active_randomization
                 );
-                sequence_capture.phase =
-                    SsrSequenceCaptureState::Phase::RESTORE_CAMERA;
                 LOG_INFO(
-                    "Finished queuing SSR sequence capture to '{}'.",
+                    "Finished queuing SSR dataset variation {}/{} to '{}'.",
+                    sequence_capture.variation_index + 1,
+                    sequence_capture.variation_count,
                     sequence_capture.output_directory.generic_string()
                 );
+                ++sequence_capture.variation_index;
+                if (sequence_capture.variation_index < sequence_capture.variation_count) {
+                    sequence_capture.phase = SsrSequenceCaptureState::Phase::APPLY_RANDOMIZATION;
+                } else if (
+                    sequence_capture.active_randomization.enabled &&
+                    !sequence_capture.original_materials.empty()
+                ) {
+                    sequence_capture.phase = SsrSequenceCaptureState::Phase::RESTORE_MATERIALS;
+                } else {
+                    sequence_capture.phase = SsrSequenceCaptureState::Phase::RESTORE_CAMERA;
+                }
             } else {
-                sequence_capture.phase =
-                    SsrSequenceCaptureState::Phase::APPLY_POSE;
+                sequence_capture.phase = SsrSequenceCaptureState::Phase::APPLY_POSE;
             }
         }
 
-        QueueSsrDatasetExport(
-            raster_context,
-            raster_config,
-            time,
-            ssr_pass->HasValidTemporalOutput()
-        );
+        QueueSsrDatasetExport(raster_context, raster_config, time, ssr_pass->HasValidTemporalOutput());
 
         // - Cooperative Ops
         processing_image = cooperative_ops_pass->Process(raster_context, raster_config, processing_image);

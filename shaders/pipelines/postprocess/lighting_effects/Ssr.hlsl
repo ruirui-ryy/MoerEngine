@@ -406,6 +406,13 @@ SsrHit evaluate_ssr(float2 uv, out float reflection_weight) {
 
     float roughness =
         TextureHandle(param.gbuffer_metal_rough_ao).Sample2D<float2>(uv).y;
+    if (
+        param.ssr_is_force_ground_enable_ssr == 1
+        && param.ssr_ground_roughness_override >= 0.0
+        && normal.y + 0.001 >= 1.0
+    ) {
+        roughness = saturate(param.ssr_ground_roughness_override);
+    }
     float4 glossy_lobe = compute_projected_glossy_lobe(
         normal,
         -camera_to_pixel,

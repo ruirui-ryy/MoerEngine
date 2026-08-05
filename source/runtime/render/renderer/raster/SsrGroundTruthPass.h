@@ -95,6 +95,10 @@ public:
                 || std::abs(reference_roughness_threshold - config.ssr_roughness_threshold) > 1e-6f
                 || std::abs(reference_metallic_threshold - config.ssr_metallic_threshold) > 1e-6f
                 || reference_force_ground != config.ssr_is_force_ground_enable_ssr
+                || std::abs(
+                    reference_ground_roughness_override
+                    - config.ssr_dataset_ground_roughness_override
+                ) > 1e-6f
                 || reference_brdf_multi_scatter != config.shading_brdf_enable_multi_scatter
                 || reference_brdf_ndf != static_cast<uint>(config.shading_brdf_NDF_mode)
                 || reference_brdf_g != static_cast<uint>(config.shading_brdf_G_mode)
@@ -118,6 +122,8 @@ public:
             reference_roughness_threshold = config.ssr_roughness_threshold;
             reference_metallic_threshold  = config.ssr_metallic_threshold;
             reference_force_ground = config.ssr_is_force_ground_enable_ssr;
+            reference_ground_roughness_override =
+                config.ssr_dataset_ground_roughness_override;
             reference_brdf_multi_scatter = config.shading_brdf_enable_multi_scatter;
             reference_brdf_ndf = static_cast<uint>(config.shading_brdf_NDF_mode);
             reference_brdf_g = static_cast<uint>(config.shading_brdf_G_mode);
@@ -185,6 +191,7 @@ public:
         param.force_ground_enable_ssr  = config.ssr_is_force_ground_enable_ssr ? 1u : 0u;
         param.preview_exposure         = config.ssr_gt_preview_exposure;
         param.environment_scale        = environment_scale;
+        param.ground_roughness_override = config.ssr_dataset_ground_roughness_override;
 
         const uint2 resolution = uint2(context.textures.ssr_ground_truth.GetSize());
         context.cmd_list
@@ -242,6 +249,7 @@ private:
     float                  reference_roughness_threshold = 0.0f;
     float                  reference_metallic_threshold  = 0.0f;
     bool                   reference_force_ground        = false;
+    float                  reference_ground_roughness_override = -1.0f;
     bool                   reference_brdf_multi_scatter  = false;
     uint                   reference_brdf_ndf            = 0;
     uint                   reference_brdf_g              = 0;
