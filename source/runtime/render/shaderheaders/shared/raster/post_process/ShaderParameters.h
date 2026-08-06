@@ -211,11 +211,13 @@ struct SsrGroundTruthParam {
 
     float3 environment_scale;
     float  ground_roughness_override;
+
+    uint max_path_bounces;
 };
 
 #ifdef __cplusplus
 static_assert(sizeof(SsrGroundTruthFrameData) == 48);
-static_assert(sizeof(SsrGroundTruthParam) == 48);
+static_assert(sizeof(SsrGroundTruthParam) == 52);
 #endif
 
 struct SmaaSharedPipelineBindlessParam {

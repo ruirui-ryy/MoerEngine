@@ -100,6 +100,7 @@ struct SsrDatasetReadback {
     uint2                   resolution;
     uint64                  frame_index;
     uint                    ground_truth_spp;
+    uint                    ground_truth_max_path_bounces;
     bool                    history_valid        = false;
     bool                    is_sequence_frame    = false;
     uint                    sequence_frame_index = 0;
@@ -459,14 +460,16 @@ void ScheduleSsrDatasetWrite(RasterContext& context, const SharedPtr<SsrDatasetR
                      << "  \"color_space\": \"linear_hdr\",\n"
                      << "  \"history_source\": \"previous_raw_ssr_radiance\",\n"
                      << "  \"ground_truth_included\": true,\n"
-                     << "  \"ground_truth_generator\": \"one_bounce_nee_rt_specular_reference\",\n"
+                     << "  \"ground_truth_generator\": \"multi_bounce_nee_path_traced_specular_reference\",\n"
                      << "  \"ground_truth_spp\": " << readback->ground_truth_spp << ",\n"
+                     << "  \"ground_truth_max_path_bounces\": "
+                     << readback->ground_truth_max_path_bounces << ",\n"
                      << "  \"ground_truth_component\": \"indirect_specular\",\n"
                      << "  \"ground_truth_denoiser\": \"none\",\n"
                      << "  \"ground_truth_complete\": true,\n"
                      << "  \"ground_truth_paper_equivalent\": false,\n"
                      << "  \"ground_truth_limitations\": "
-                        "\"one specular bounce, opaque geometry, no OptiX denoising\",\n"
+                        "\"opaque geometry, static cubemap environment, no OptiX denoising\",\n"
                      << "  \"tone_mapping\": \"none\",\n"
                      << "  \"tensors\": [\n";
             for (size_t i = 0; i < readback->tensors.size(); i++) {
@@ -497,6 +500,8 @@ void QueueSsrDatasetExport(
     readback->resolution       = context.GetResolution();
     readback->frame_index      = frame_index;
     readback->ground_truth_spp = config.ssr_gt_accumulated_spp;
+    readback->ground_truth_max_path_bounces =
+        static_cast<uint>(std::max(config.ssr_gt_max_path_bounces, 1));
     readback->history_valid    = temporal_output_valid;
     readback->output_directory = ConfigManager::GetInstance().GetWorkspacePath() / "saved" / "ssr_dataset" /
                                  std::format("frame_{:06}", frame_index);
@@ -512,15 +517,24 @@ void ScheduleSsrSequenceManifestWrite(
     std::filesystem::path   output_directory,
     Array<SsrCameraPose>    poses,
     uint                    ground_truth_spp,
+    uint                    ground_truth_max_path_bounces,
     uint                    recording_stride,
     SsrDatasetRandomization randomization
 ) {
     context.cmd_list.AddCallback([output_directory = std::move(output_directory),
                                   poses            = std::move(poses),
                                   ground_truth_spp,
+                                  ground_truth_max_path_bounces,
                                   recording_stride,
                                   randomization = std::move(randomization)]() {
-        LambdaTask::Create([output_directory, poses, ground_truth_spp, recording_stride, randomization]() {
+        LambdaTask::Create([
+            output_directory,
+            poses,
+            ground_truth_spp,
+            ground_truth_max_path_bounces,
+            recording_stride,
+            randomization
+        ]() {
             std::error_code error;
             std::filesystem::create_directories(output_directory, error);
             if (error) {
@@ -543,6 +557,8 @@ void ScheduleSsrSequenceManifestWrite(
                      << "  \"frame_count\": " << poses.size() << ",\n"
                      << "  \"recording_stride\": " << recording_stride << ",\n"
                      << "  \"ground_truth_spp\": " << ground_truth_spp << ",\n"
+                     << "  \"ground_truth_max_path_bounces\": "
+                     << ground_truth_max_path_bounces << ",\n"
                      << "  \"first_frame_history_valid\": false,\n"
                      << "  \"randomization\": {\n"
                      << "    \"enabled\": " << (randomization.enabled ? "true" : "false") << ",\n"
@@ -1196,6 +1212,8 @@ bool RasterRenderer::RunSingle(const SharedPtr<EditorConfig> editor_config, cons
             raster_config.ssr_gt_is_ready) {
             auto readback              = sequence_capture.current_readback;
             readback->ground_truth_spp = raster_config.ssr_gt_accumulated_spp;
+            readback->ground_truth_max_path_bounces =
+                static_cast<uint>(std::max(raster_config.ssr_gt_max_path_bounces, 1));
             EnqueueSsrGroundTruthReadback(raster_context, readback);
             ScheduleSsrDatasetWrite(raster_context, readback);
 
@@ -1215,6 +1233,7 @@ bool RasterRenderer::RunSingle(const SharedPtr<EditorConfig> editor_config, cons
                     sequence_capture.output_directory,
                     sequence_capture.poses,
                     readback->ground_truth_spp,
+                    readback->ground_truth_max_path_bounces,
                     static_cast<uint>(raster_config.ssr_sequence_record_stride),
                     sequence_capture.active_randomization
                 );

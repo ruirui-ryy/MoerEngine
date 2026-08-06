@@ -562,9 +562,11 @@ void RasterUI::ShowConfig() {
                 m_config.ssr_gt_is_ready        = false;
             }
             ImGui::InputInt("GT Samples / Frame", &m_config.ssr_gt_samples_per_frame);
+            ImGui::SliderInt("GT Max Path Bounces", &m_config.ssr_gt_max_path_bounces, 1, 8);
             ImGui::SliderFloat("GT Preview Exposure", &m_config.ssr_gt_preview_exposure, 1.0f, 128.0f);
             m_config.ssr_gt_target_spp        = Max(1, Min(m_config.ssr_gt_target_spp, 16384));
             m_config.ssr_gt_samples_per_frame = Max(1, Min(m_config.ssr_gt_samples_per_frame, 64));
+            m_config.ssr_gt_max_path_bounces  = Max(1, Min(m_config.ssr_gt_max_path_bounces, 8));
 
             const bool  gt_aa_supported = m_config.aa_mode != EAaMode::SMAA_T2X;
             const char* gt_button_label = (m_config.ssr_gt_is_generating || m_config.ssr_gt_is_ready) ?
@@ -593,7 +595,7 @@ void RasterUI::ShowConfig() {
             ImGui::ProgressBar(Min(gt_progress, 1.0f), ImVec2(-1.0f, 0.0f), gt_progress_text.c_str());
             ImGui::TextDisabled(
                 "Keep camera and scene still while accumulating. "
-                "This is a single-bounce RT reference; no OptiX denoiser."
+                "This is a multi-bounce path-traced reference; no OptiX denoiser."
             );
 
             ImGui::BeginDisabled(!m_config.ssr_gt_is_ready);

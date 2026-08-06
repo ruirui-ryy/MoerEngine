@@ -140,48 +140,62 @@ float LightVisibility(Moer::GLight light, float3 position, float3 normal) {
     return 1.0;
 }
 
+float3 EvaluateBsdfCosine(
+    Moer::MaterialSample material,
+    float3 normal,
+    float3 view,
+    float3 light_direction
+) {
+    if (dot(normal, light_direction) <= 0.0 || dot(normal, view) <= 0.0) {
+        return 0.0;
+    }
+
+    float3 half_vector = normalize(view + light_direction);
+    float NoL = saturate(dot(normal, light_direction));
+    float NoV = saturate(dot(normal, view));
+    float NoH = saturate(dot(normal, half_vector));
+    float VoH = saturate(dot(view, half_vector));
+    float roughness = max(material.roughness, 0.001);
+
+    float3 fresnel = STL::BRDF::FresnelTerm(material.specular_f0, VoH);
+    float distribution = STL::BRDF::DistributionTerm(roughness, NoH);
+    float geometry = STL::BRDF::GeometryTermMod(roughness, NoL, NoV, VoH, NoH);
+    float diffuse = STL::BRDF::DiffuseTerm(roughness, NoL, NoV, VoH) * NoL;
+    float3 specular = fresnel * distribution * geometry * NoL;
+    return (1.0 - fresnel) * material.diffuse_albedo * diffuse + specular;
+}
+
 float3 EvaluateDirectLight(
-    BRDFContext brdf,
+    Moer::MaterialSample material,
     Moer::GLight light,
-    float3 position
+    float3 position,
+    float3 normal,
+    float3 view
 ) {
     if (light.type == Moer::ELightType::Directional) {
         float3 L = normalize(-light.direction.xyz);
-        float NoL = saturate(dot(brdf.N, L));
-        brdf.UpdatePerLight(
-            light.intensity * light.color.rgb,
-            L,
-            TextureHandle(lighting_data.lut_ggx_emu_handle).SampleLevel<float3>(
-                float2(NoL, brdf.roughness)
-            )
-        );
-        return brdf.Evaluate();
+        return EvaluateBsdfCosine(material, normal, view, L)
+            * light.intensity * light.color.rgb;
     }
     if (light.type == Moer::ELightType::Point) {
         float3 to_light = light.position.xyz - position;
         float distance_squared = max(dot(to_light, to_light), 1e-6);
         float3 L = to_light * rsqrt(distance_squared);
-        float NoL = saturate(dot(brdf.N, L));
-        brdf.UpdatePerLight(
-            light.intensity * light.color.rgb,
-            L,
-            TextureHandle(lighting_data.lut_ggx_emu_handle).SampleLevel<float3>(
-                float2(NoL, brdf.roughness)
-            )
-        );
-        return brdf.Evaluate() / (4.0 * PI * distance_squared);
-    }
-    if (
-        light.type == Moer::ELightType::Environment
-        || light.type == Moer::ELightType::Ambient
-        || light.type == Moer::ELightType::Spot
-    ) {
-        return light.intensity * light.color.rgb;
+        return EvaluateBsdfCosine(material, normal, view, L)
+            * light.intensity * light.color.rgb
+            / (4.0 * PI * distance_squared);
     }
     return 0.0;
 }
 
-float3 EvaluateHitRadiance(
+struct PathSurface {
+    float3 position;
+    float3 normal;
+    float3 view;
+    Moer::MaterialSample material;
+};
+
+PathSurface GetPathSurface(
     RayDesc ray,
     uint instance_id,
     uint geometry_id,
@@ -190,6 +204,7 @@ float3 EvaluateHitRadiance(
     float hit_t,
     bool backface
 ) {
+    PathSurface surface = (PathSurface)0;
     Moer::GeometryRecord geometry = Moer::GetGeometryRecordFrom(
         GetGeometryParams(),
         instance_id,
@@ -199,7 +214,7 @@ float3 EvaluateHitRadiance(
         Moer::EGA_All,
         backface
     );
-    Moer::MaterialSample material = Moer::SampleGeometryMaterial(
+    surface.material = Moer::SampleGeometryMaterial(
         geometry,
         0.0,
         0.0,
@@ -207,76 +222,143 @@ float3 EvaluateHitRadiance(
         Moer::EMA_All
     );
 
-    float3 position = ray.Origin + ray.Direction * hit_t;
-    float3 normal   = normalize(material.normal);
-    float3 view     = normalize(-ray.Direction);
-    if (dot(normal, view) < 0.0) {
-        normal = -normal;
+    surface.position = ray.Origin + ray.Direction * hit_t;
+    surface.normal   = normalize(surface.material.normal);
+    surface.view     = normalize(-ray.Direction);
+    if (dot(surface.normal, surface.view) < 0.0) {
+        surface.normal = -surface.normal;
     }
+    return surface;
+}
 
-    float NoV = saturate(dot(normal, view));
-    BRDFContext brdf;
-    brdf.Init(
-        material.roughness,
-        material.base_color,
-        material.metalness,
-        normal,
-        view,
-        TextureHandle(lighting_data.lut_ggx_emu_handle).SampleLevel<float3>(
-            float2(NoV, material.roughness)
-        ),
-        TextureHandle(lighting_data.lut_ggx_eavg_handle).SampleLevel<float3>(
-            float2(0.0, material.roughness)
-        )
-    );
-    brdf.SetConfig(
-        lighting_data.brdf_enable_multi_scatter,
-        lighting_data.brdf_NDF_mode,
-        lighting_data.brdf_G_mode,
-        lighting_data.brdf_G_is_ibl
-    );
-
-    float3 environment_diffuse =
-        environment_texture.SampleLevel(environment_sampler, normal, 0.0).rgb
-        * param.environment_scale
-        * material.diffuse_albedo;
-    float3 environment_reflection_direction = reflect(-view, normal);
-    float3 environment_specular =
-        environment_texture.SampleLevel(
-            environment_sampler,
-            environment_reflection_direction,
-            0.0
-        ).rgb
-        * param.environment_scale
-        * material.specular_f0;
-
-    float3 radiance =
-        material.emissive
-        + environment_diffuse
-        + environment_specular;
+float3 EvaluatePathDirectLighting(PathSurface surface) {
+    float3 radiance = 0.0;
     ArrayBuffer light_buffer = ArrayBuffer(param.light_buf_hdl);
     for (uint light_index = 0; light_index < lighting_data.light_count; ++light_index) {
         Moer::GLight light = light_buffer.Load<Moer::GLight>(light_index);
-        float visibility = LightVisibility(light, position, normal);
-        radiance += EvaluateDirectLight(brdf, light, position) * visibility;
+        if (
+            light.type != Moer::ELightType::Directional
+            && light.type != Moer::ELightType::Point
+        ) {
+            continue;
+        }
+        float visibility = LightVisibility(light, surface.position, surface.normal);
+        radiance += EvaluateDirectLight(
+            surface.material,
+            light,
+            surface.position,
+            surface.normal,
+            surface.view
+        ) * visibility;
     }
     return max(radiance, 0.0);
 }
 
-float3 TraceReflection(float3 origin, float3 direction) {
+float Luminance(float3 value) {
+    return dot(max(value, 0.0), float3(0.2126, 0.7152, 0.0722));
+}
+
+bool SamplePathBsdf(
+    PathSurface surface,
+    inout uint rng,
+    out float3 direction,
+    out float3 sample_weight
+) {
+    float diffuse_importance = Luminance(surface.material.diffuse_albedo);
+    float specular_importance = Luminance(surface.material.specular_f0);
+    float importance_sum = diffuse_importance + specular_importance;
+    float diffuse_probability = importance_sum > 1e-6
+        ? diffuse_importance / importance_sum
+        : 0.5;
+    diffuse_probability = clamp(diffuse_probability, 0.05, 0.95);
+
+    float3x3 basis = STL::Geometry::GetBasis(surface.normal);
+    float2 random_uv = float2(Random01(rng), Random01(rng));
+    if (Random01(rng) < diffuse_probability) {
+        float3 local_direction = STL::ImportanceSampling::Cosine::GetRay(random_uv);
+        direction = normalize(STL::Geometry::RotateVectorInverse(basis, local_direction));
+    } else {
+        float3 view_local = STL::Geometry::RotateVector(basis, surface.view);
+        float roughness = max(surface.material.roughness, 0.001);
+        float3 half_local = STL::ImportanceSampling::VNDF::GetRay(
+            random_uv,
+            float2(roughness, roughness),
+            view_local,
+            1.0
+        );
+        float3 reflected_local = reflect(-view_local, half_local);
+        direction = normalize(STL::Geometry::RotateVectorInverse(basis, reflected_local));
+    }
+
+    float NoL = saturate(dot(surface.normal, direction));
+    float NoV = saturate(dot(surface.normal, surface.view));
+    if (!IsFinite3(direction) || NoL <= 0.0 || NoV <= 0.0) {
+        direction = 0.0;
+        sample_weight = 0.0;
+        return false;
+    }
+
+    float3 half_vector = normalize(surface.view + direction);
+    float NoH = saturate(dot(surface.normal, half_vector));
+    float diffuse_pdf = STL::ImportanceSampling::Cosine::GetPDF(NoL);
+    float specular_pdf = STL::ImportanceSampling::VNDF::GetPDF(
+        NoV,
+        NoH,
+        max(surface.material.roughness, 0.001)
+    );
+    float mixture_pdf =
+        diffuse_probability * diffuse_pdf
+        + (1.0 - diffuse_probability) * specular_pdf;
+    if (isnan(mixture_pdf) || isinf(mixture_pdf) || mixture_pdf <= 1e-7) {
+        direction = 0.0;
+        sample_weight = 0.0;
+        return false;
+    }
+
+    sample_weight = EvaluateBsdfCosine(
+        surface.material,
+        surface.normal,
+        surface.view,
+        direction
+    ) / mixture_pdf;
+    return IsFinite3(sample_weight) && any(sample_weight > 0.0);
+}
+
+float3 TracePath(float3 origin, float3 direction, inout uint rng) {
+    float3 radiance = 0.0;
+    float3 throughput = 1.0;
     RayDesc ray;
     ray.Origin    = origin;
     ray.Direction = direction;
     ray.TMin      = 0.001;
     ray.TMax      = lighting_data.far_clip;
 
-    uint instance_id;
-    uint geometry_id;
-    uint primitive_id;
-    float2 barycentrics;
-    float hit_t;
-    bool backface;
-    if (!TraceOpaque(
+    for (uint bounce = 0; bounce < param.max_path_bounces; ++bounce) {
+        uint instance_id;
+        uint geometry_id;
+        uint primitive_id;
+        float2 barycentrics;
+        float hit_t;
+        bool backface;
+        if (!TraceOpaque(
+                ray,
+                instance_id,
+                geometry_id,
+                primitive_id,
+                barycentrics,
+                hit_t,
+                backface
+            )) {
+            float3 environment_radiance = environment_texture.SampleLevel(
+                environment_sampler,
+                ray.Direction,
+                0.0
+            ).rgb * param.environment_scale;
+            radiance += throughput * environment_radiance;
+            break;
+        }
+
+        PathSurface surface = GetPathSurface(
             ray,
             instance_id,
             geometry_id,
@@ -284,23 +366,52 @@ float3 TraceReflection(float3 origin, float3 direction) {
             barycentrics,
             hit_t,
             backface
-        )) {
-        return environment_texture.SampleLevel(
-            environment_sampler,
-            direction,
-            0.0
-        ).rgb * param.environment_scale;
+        );
+        if (
+            !IsFinite3(surface.position)
+            || !IsFinite3(surface.normal)
+            || dot(surface.normal, surface.normal) <= 1e-6
+        ) {
+            break;
+        }
+
+        radiance += throughput * (
+            max(surface.material.emissive, 0.0)
+            + EvaluatePathDirectLighting(surface)
+        );
+
+        if (bounce + 1u >= param.max_path_bounces) {
+            break;
+        }
+
+        float3 next_direction;
+        float3 bounce_weight;
+        if (!SamplePathBsdf(surface, rng, next_direction, bounce_weight)) {
+            break;
+        }
+        throughput *= bounce_weight;
+        if (!IsFinite3(throughput) || all(throughput <= 1e-6)) {
+            break;
+        }
+
+        if (bounce >= 2u) {
+            float continuation_probability = clamp(max(
+                throughput.x,
+                max(throughput.y, throughput.z)
+            ), 0.05, 0.95);
+            if (Random01(rng) > continuation_probability) {
+                break;
+            }
+            throughput /= continuation_probability;
+        }
+
+        ray.Origin    = surface.position + surface.normal * 0.002;
+        ray.Direction = next_direction;
+        ray.TMin      = 0.001;
+        ray.TMax      = lighting_data.far_clip;
     }
 
-    return EvaluateHitRadiance(
-        ray,
-        instance_id,
-        geometry_id,
-        primitive_id,
-        barycentrics,
-        hit_t,
-        backface
-    );
+    return max(radiance, 0.0);
 }
 
 float3 SampleGgxReflection(
@@ -422,9 +533,10 @@ void main(uint2 pixel_position : SV_DispatchThreadID) {
             continue;
         }
 
-        float3 sample_radiance = TraceReflection(
+        float3 sample_radiance = TracePath(
             primary_position + normal * 0.002,
-            direction
+            direction,
+            rng
         );
         if (IsFinite3(sample_radiance)) {
             float3 sample_weight = PrimarySpecularSampleWeight(

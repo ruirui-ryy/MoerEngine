@@ -276,6 +276,7 @@ struct RasterConfig {
     bool          ssr_gt_is_ready                    = false;
     int           ssr_gt_target_spp                  = 2048;
     int           ssr_gt_samples_per_frame           = 1;
+    int           ssr_gt_max_path_bounces            = 4;
     uint32_t      ssr_gt_accumulated_spp             = 0;
     float         ssr_gt_preview_exposure            = 32.0f;
     bool          ssr_sequence_record_requested      = false;

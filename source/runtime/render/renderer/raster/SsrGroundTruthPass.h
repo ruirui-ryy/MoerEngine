@@ -103,6 +103,8 @@ public:
                 || reference_brdf_ndf != static_cast<uint>(config.shading_brdf_NDF_mode)
                 || reference_brdf_g != static_cast<uint>(config.shading_brdf_G_mode)
                 || reference_brdf_ibl != config.shading_brdf_G_is_ibl
+                || reference_max_path_bounces
+                    != static_cast<uint>(std::max(config.ssr_gt_max_path_bounces, 1))
                 || reference_sky_exposure_enabled != config.skybox_exposure_correct_enabled
                 || std::abs(
                     reference_sky_exposure_log10
@@ -128,6 +130,8 @@ public:
             reference_brdf_ndf = static_cast<uint>(config.shading_brdf_NDF_mode);
             reference_brdf_g = static_cast<uint>(config.shading_brdf_G_mode);
             reference_brdf_ibl = config.shading_brdf_G_is_ibl;
+            reference_max_path_bounces =
+                static_cast<uint>(std::max(config.ssr_gt_max_path_bounces, 1));
             reference_sky_exposure_enabled = config.skybox_exposure_correct_enabled;
             reference_sky_exposure_log10 = config.skybox_exposure_correct_factor_log10;
             reference_view_valid = true;
@@ -192,6 +196,8 @@ public:
         param.preview_exposure         = config.ssr_gt_preview_exposure;
         param.environment_scale        = environment_scale;
         param.ground_roughness_override = config.ssr_dataset_ground_roughness_override;
+        param.max_path_bounces =
+            static_cast<uint>(std::max(config.ssr_gt_max_path_bounces, 1));
 
         const uint2 resolution = uint2(context.textures.ssr_ground_truth.GetSize());
         context.cmd_list
@@ -254,6 +260,7 @@ private:
     uint                   reference_brdf_ndf            = 0;
     uint                   reference_brdf_g              = 0;
     bool                   reference_brdf_ibl            = false;
+    uint                   reference_max_path_bounces    = 1;
     bool                   reference_sky_exposure_enabled = false;
     float                  reference_sky_exposure_log10   = 0.0f;
     bool                   reference_view_valid = false;
