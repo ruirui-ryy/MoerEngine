@@ -44,6 +44,20 @@ bool IsFinite3(float3 value) {
     return !any(isnan(value)) && !any(isinf(value));
 }
 
+bool IsFinite1(float value) {
+    return !isnan(value) && !isinf(value);
+}
+
+bool IsValidRay(RayDesc ray) {
+    return IsFinite3(ray.Origin)
+        && IsFinite3(ray.Direction)
+        && dot(ray.Direction, ray.Direction) > 1e-8
+        && IsFinite1(ray.TMin)
+        && IsFinite1(ray.TMax)
+        && ray.TMin >= 0.0
+        && ray.TMax > ray.TMin;
+}
+
 bool IsForcedGroundPixel(float3 normal) {
     return param.force_ground_enable_ssr != 0 && normal.y + 0.001 >= 1.0;
 }
@@ -79,6 +93,14 @@ bool TraceOpaque(
     out float hit_t,
     out bool backface
 ) {
+    if (!IsValidRay(ray)) {
+        instance_id = geometry_id = primitive_id = 0;
+        barycentrics = 0.0;
+        hit_t = 0.0;
+        backface = false;
+        return false;
+    }
+
     RayQuery<
         RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES |
         RAY_FLAG_FORCE_OPAQUE>
@@ -109,6 +131,10 @@ bool IsVisible(float3 origin, float3 direction, float max_t) {
     shadow_ray.Direction = direction;
     shadow_ray.TMin      = 0.001;
     shadow_ray.TMax      = max_t;
+
+    if (!IsValidRay(shadow_ray)) {
+        return false;
+    }
 
     RayQuery<
         RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES |
@@ -327,6 +353,15 @@ bool SamplePathBsdf(
 float3 TracePath(float3 origin, float3 direction, inout uint rng) {
     float3 radiance = 0.0;
     float3 throughput = 1.0;
+    if (
+        !IsFinite3(origin)
+        || !IsFinite3(direction)
+        || !IsFinite1(lighting_data.far_clip)
+        || lighting_data.far_clip <= 0.001
+    ) {
+        return 0.0;
+    }
+
     RayDesc ray;
     ray.Origin    = origin;
     ray.Direction = direction;
@@ -355,6 +390,10 @@ float3 TracePath(float3 origin, float3 direction, inout uint rng) {
                 0.0
             ).rgb * param.environment_scale;
             radiance += throughput * environment_radiance;
+            break;
+        }
+
+        if (!IsFinite1(hit_t) || hit_t < ray.TMin || hit_t > ray.TMax) {
             break;
         }
 
@@ -508,7 +547,24 @@ void main(uint2 pixel_position : SV_DispatchThreadID) {
         ? saturate(param.ground_roughness_override)
         : metallic_roughness.y;
     float3 primary_position = WorldPosFromDepth(depth, uv, lighting_data.clip2world);
-    float3 view_direction = normalize(lighting_data.camera_position - primary_position);
+    float3 position_to_camera = lighting_data.camera_position - primary_position;
+    float position_distance_squared = dot(position_to_camera, position_to_camera);
+    float far_clip = lighting_data.far_clip;
+    if (
+        !IsFinite3(primary_position)
+        || !IsFinite3(position_to_camera)
+        || !IsFinite1(position_distance_squared)
+        || !IsFinite1(far_clip)
+        || position_distance_squared <= 1e-8
+        || far_clip <= 0.001
+        || position_distance_squared > far_clip * far_clip * 1.01
+    ) {
+        rw_accumulation[pixel_position] = 0.0;
+        rw_ground_truth[pixel_position] = 0.0;
+        rw_ground_truth_preview[pixel_position] = 0.0;
+        return;
+    }
+    float3 view_direction = position_to_camera * rsqrt(position_distance_squared);
 
     float4 accumulation =
         param.reset_accumulation != 0

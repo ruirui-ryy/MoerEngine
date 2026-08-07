@@ -214,9 +214,6 @@ entt::entity Scene::GetMainDirectionalLightEntity() const {
     if (entity == entt::null) {
         // 如果没找到，忽略 MainTag，继续找
         entity = r().view<ecs::CLightDirectional>().front();
-        if (entity == entt::null) {
-            LOG_ERROR("No directional light found in scene");
-        }
     }
     return entity;
 }
