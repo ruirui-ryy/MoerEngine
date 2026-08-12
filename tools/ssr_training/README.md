@@ -37,6 +37,13 @@ Input channel order:
 5. tone-mapped glossy-motion history RGB;
 6. tone-mapped geometry-motion history RGB.
 
+New captures default to deterministic stochastic glossy SSR. Each eligible
+pixel samples one GGX visible-normal (VNDF) reflection ray from its primary
+normal, view direction, and roughness. `metadata.json` records
+`ssr_generator = "ggx_vndf_stochastic_1spp"` and the exact per-frame
+`stochastic_seed`. Extra metadata fields are backward-compatible with the
+current loaders; older ideal-specular exports remain readable.
+
 All HDR color tensors use the same Reinhard transform. Invalid SSR and history
 colors are zeroed using their exported validity channels. Auxiliary features
 remain in their exported numeric ranges.

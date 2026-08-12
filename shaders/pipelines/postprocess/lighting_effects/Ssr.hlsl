@@ -229,6 +229,60 @@ float3 sample_reflection_radiance(float2 uv) {
     return TextureHandle(param.color_tex).Sample2D<float4>(uv).rgb;
 }
 
+float uint_to_unit_float(uint value) {
+    // Retain the high 24 bits so the conversion is exactly representable in
+    // float and always remains in [0, 1).
+    return float(value >> 8u) * (1.0 / 16777216.0);
+}
+
+float2 stochastic_sample_uv(float2 uv) {
+    uint2 resolution = max(uint2(param.resolution), uint2(1u, 1u));
+    uint2 pixel = min(uint2(uv * param.resolution), resolution - 1u);
+    uint pixel_index = pixel.y * resolution.x + pixel.x;
+    uint state = STL::Sequence::HashCombine(
+        STL::Sequence::Hash(param.ssr_stochastic_seed + 0x035f9f29u),
+        pixel_index
+    );
+    state = STL::Sequence::Hash(state + 0x9e3779b9u);
+    float x = uint_to_unit_float(state);
+    state = STL::Sequence::Hash(state + 0x9e3779b9u);
+    return float2(x, uint_to_unit_float(state));
+}
+
+bool sample_stochastic_reflection_direction(
+    float2 uv,
+    float3 normal,
+    float3 view_direction,
+    float roughness,
+    out float3 reflected_world
+) {
+    float3x3 local_basis = STL::Geometry::GetBasis(normal);
+    float3 view_local = STL::Geometry::RotateVector(local_basis, view_direction);
+    if (!is_finite_float3(view_local) || view_local.z <= 1e-6) {
+        reflected_world = float3(0.0, 0.0, 0.0);
+        return false;
+    }
+
+    float clamped_roughness = clamp(roughness, 1e-3, 1.0);
+    float3 half_vector_local = STL::ImportanceSampling::VNDF::GetRay(
+        stochastic_sample_uv(uv),
+        float2(clamped_roughness, clamped_roughness),
+        view_local,
+        1.0
+    );
+    float3 reflected_local = reflect(-view_local, half_vector_local);
+    if (!is_finite_float3(reflected_local) || reflected_local.z <= 1e-6) {
+        reflected_world = float3(0.0, 0.0, 0.0);
+        return false;
+    }
+
+    reflected_world = normalize(
+        STL::Geometry::RotateVectorInverse(local_basis, reflected_local)
+    );
+    return is_finite_float3(reflected_world)
+        && dot(reflected_world, normal) > 1e-6;
+}
+
 SsrHit make_ssr_miss() {
     SsrHit hit;
     hit.radiance           = float3(0.0, 0.0, 0.0);
@@ -387,22 +441,21 @@ SsrHit evaluate_ssr(float2 uv, out float reflection_weight) {
     }
     camera_to_pixel *= rsqrt(camera_to_pixel_length_squared);
 
-    float3 reflect_dir = normalize(reflect(camera_to_pixel, normal));
-    if (!is_finite_float3(reflect_dir)) {
+    float3 pure_reflection_direction = normalize(reflect(camera_to_pixel, normal));
+    if (!is_finite_float3(pure_reflection_direction)) {
         SsrHit invalid_hit = make_ssr_miss();
         invalid_hit.invalid_value = true;
         return invalid_hit;
     }
 
     reflection_weight =
-        0.02 + 0.98 * pow(1.0 - dot(reflect_dir, normal), 2.0);
+        0.02 + 0.98 * pow(1.0 - dot(pure_reflection_direction, normal), 2.0);
 
     float jitter = param.ssr_is_enable_jitter != 0
         ? fmod(uv.x * param.resolution.x + uv.y * param.resolution.y, 4.0) * 0.25
         : 0.0;
 
     float3 ray_origin = primary_hit_position + normal * 0.1;
-    float3 step_direction = reflect_dir * param.ssr_step_base;
 
     float roughness =
         TextureHandle(param.gbuffer_metal_rough_ao).Sample2D<float2>(uv).y;
@@ -416,14 +469,35 @@ SsrHit evaluate_ssr(float2 uv, out float reflection_weight) {
     float4 glossy_lobe = compute_projected_glossy_lobe(
         normal,
         -camera_to_pixel,
-        reflect_dir,
+        pure_reflection_direction,
         roughness
     );
+
+    float3 trace_direction = pure_reflection_direction;
+    bool valid_trace_direction = true;
+    if (param.ssr_stochastic_seed != 0) {
+        valid_trace_direction = sample_stochastic_reflection_direction(
+            uv,
+            normal,
+            -camera_to_pixel,
+            roughness,
+            trace_direction
+        );
+    }
+
+    if (!valid_trace_direction) {
+        SsrHit result = make_ssr_miss();
+        result.glossy_lobe = is_finite_float4(glossy_lobe)
+            ? glossy_lobe
+            : float4(0.0, 0.0, 0.0, 0.0);
+        result.invalid_value = !is_finite_float4(glossy_lobe);
+        return result;
+    }
 
     SsrHit result = trace_ssr(
         primary_hit_position,
         ray_origin,
-        step_direction,
+        trace_direction * param.ssr_step_base,
         jitter
     );
     if (!is_finite_float4(glossy_lobe)) {

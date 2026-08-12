@@ -58,6 +58,23 @@ uint64 MakeSsrSequenceId() {
                                    .count());
 }
 
+uint32 HashSsrSeed(uint32 value) {
+    value ^= value >> 16u;
+    value *= 0x7feb352du;
+    value ^= value >> 15u;
+    value *= 0x846ca68bu;
+    value ^= value >> 16u;
+    return value;
+}
+
+uint32 MakeSsrStochasticSeed(uint32 base_seed, uint64 frame_identity) {
+    const uint32 folded_frame = static_cast<uint32>(frame_identity) ^
+                                static_cast<uint32>(frame_identity >> 32u);
+    const uint32 seed = HashSsrSeed(base_seed ^ HashSsrSeed(folded_frame + 0x9e3779b9u));
+    // Zero is reserved in the shader for the ideal-specular compatibility path.
+    return seed != 0u ? seed : 1u;
+}
+
 } // namespace
 
 struct SsrExportTensor {
@@ -105,6 +122,8 @@ struct SsrDatasetReadback {
     bool                    is_sequence_frame    = false;
     uint                    sequence_frame_index = 0;
     uint                    sequence_length      = 0;
+    bool                    stochastic_glossy_enabled = false;
+    uint32                  stochastic_seed           = 0;
     SsrCameraPose           camera_pose{};
     SsrDatasetRandomization randomization{};
     Array<SsrExportTensor>  tensors;
@@ -455,6 +474,10 @@ void ScheduleSsrDatasetWrite(RasterContext& context, const SharedPtr<SsrDatasetR
                          << "  },\n";
             }
             metadata << "  \"layout\": \"HWC\",\n"
+                     << "  \"ssr_generator\": \""
+                     << (readback->stochastic_glossy_enabled ? "ggx_vndf_stochastic_1spp" : "ideal_specular")
+                     << "\",\n"
+                     << "  \"stochastic_seed\": " << readback->stochastic_seed << ",\n"
                      << "  \"dtype\": \"float16\",\n"
                      << "  \"endianness\": \"little\",\n"
                      << "  \"color_space\": \"linear_hdr\",\n"
@@ -489,7 +512,8 @@ void QueueSsrDatasetExport(
     RasterContext& context,
     RasterConfig&  config,
     uint64         frame_index,
-    bool           temporal_output_valid
+    bool           temporal_output_valid,
+    uint32         stochastic_seed
 ) {
     if (!config.ssr_export_requested || !temporal_output_valid || !config.ssr_gt_is_ready) {
         return;
@@ -503,6 +527,8 @@ void QueueSsrDatasetExport(
     readback->ground_truth_max_path_bounces =
         static_cast<uint>(std::max(config.ssr_gt_max_path_bounces, 1));
     readback->history_valid    = temporal_output_valid;
+    readback->stochastic_glossy_enabled = config.ssr_is_stochastic_glossy_enabled;
+    readback->stochastic_seed           = stochastic_seed;
     readback->output_directory = ConfigManager::GetInstance().GetWorkspacePath() / "saved" / "ssr_dataset" /
                                  std::format("frame_{:06}", frame_index);
     readback->tensors.reserve(8);
@@ -519,6 +545,8 @@ void ScheduleSsrSequenceManifestWrite(
     uint                    ground_truth_spp,
     uint                    ground_truth_max_path_bounces,
     uint                    recording_stride,
+    bool                    stochastic_glossy_enabled,
+    uint32                  stochastic_seed_base,
     SsrDatasetRandomization randomization
 ) {
     context.cmd_list.AddCallback([output_directory = std::move(output_directory),
@@ -526,6 +554,8 @@ void ScheduleSsrSequenceManifestWrite(
                                   ground_truth_spp,
                                   ground_truth_max_path_bounces,
                                   recording_stride,
+                                  stochastic_glossy_enabled,
+                                  stochastic_seed_base,
                                   randomization = std::move(randomization)]() {
         LambdaTask::Create([
             output_directory,
@@ -533,6 +563,8 @@ void ScheduleSsrSequenceManifestWrite(
             ground_truth_spp,
             ground_truth_max_path_bounces,
             recording_stride,
+            stochastic_glossy_enabled,
+            stochastic_seed_base,
             randomization
         ]() {
             std::error_code error;
@@ -560,6 +592,12 @@ void ScheduleSsrSequenceManifestWrite(
                      << "  \"ground_truth_max_path_bounces\": "
                      << ground_truth_max_path_bounces << ",\n"
                      << "  \"first_frame_history_valid\": false,\n"
+                     << "  \"ssr_generator\": \""
+                     << (stochastic_glossy_enabled ? "ggx_vndf_stochastic_1spp" : "ideal_specular")
+                     << "\",\n"
+                     << "  \"stochastic_seed_base\": " << stochastic_seed_base << ",\n"
+                     << "  \"stochastic_seed_derivation\": "
+                        "\"hash(base_seed xor hash(randomization_seed), sequence_frame_index)\",\n"
                      << "  \"randomization\": {\n"
                      << "    \"enabled\": " << (randomization.enabled ? "true" : "false") << ",\n"
                      << "    \"seed\": " << randomization.seed << ",\n"
@@ -1181,7 +1219,23 @@ bool RasterRenderer::RunSingle(const SharedPtr<EditorConfig> editor_config, cons
         processing_image = bfd_pass->Process(raster_context, raster_config, processing_image);
 
         // - Screen Space Reflection
-        processing_image = ssr_pass->Process(raster_context, raster_config, camera, processing_image);
+        uint64 stochastic_frame_identity = time;
+        uint32 stochastic_seed_base       = static_cast<uint32>(raster_config.ssr_stochastic_seed);
+        if (raster_config.ssr_sequence_is_capturing) {
+            stochastic_seed_base ^= HashSsrSeed(sequence_capture.active_randomization.seed);
+            stochastic_frame_identity = sequence_capture.capture_index;
+        }
+        const uint32 stochastic_seed = MakeSsrStochasticSeed(
+            stochastic_seed_base,
+            stochastic_frame_identity
+        );
+        processing_image = ssr_pass->Process(
+            raster_context,
+            raster_config,
+            camera,
+            processing_image,
+            stochastic_seed
+        );
         ssr_ground_truth_pass->Process(raster_context, raster_config, camera);
 
         if (sequence_capture.phase == SsrSequenceCaptureState::Phase::APPLY_POSE) {
@@ -1192,6 +1246,8 @@ bool RasterRenderer::RunSingle(const SharedPtr<EditorConfig> editor_config, cons
             readback->is_sequence_frame    = true;
             readback->sequence_frame_index = sequence_capture.capture_index;
             readback->sequence_length      = static_cast<uint>(sequence_capture.poses.size());
+            readback->stochastic_glossy_enabled = raster_config.ssr_is_stochastic_glossy_enabled;
+            readback->stochastic_seed           = stochastic_seed;
             readback->camera_pose          = sequence_capture.poses[sequence_capture.capture_index];
             readback->randomization        = sequence_capture.active_randomization;
             readback->output_directory     = sequence_capture.output_directory /
@@ -1235,6 +1291,8 @@ bool RasterRenderer::RunSingle(const SharedPtr<EditorConfig> editor_config, cons
                     readback->ground_truth_spp,
                     readback->ground_truth_max_path_bounces,
                     static_cast<uint>(raster_config.ssr_sequence_record_stride),
+                    raster_config.ssr_is_stochastic_glossy_enabled,
+                    static_cast<uint32>(raster_config.ssr_stochastic_seed),
                     sequence_capture.active_randomization
                 );
                 LOG_INFO(
@@ -1259,7 +1317,13 @@ bool RasterRenderer::RunSingle(const SharedPtr<EditorConfig> editor_config, cons
             }
         }
 
-        QueueSsrDatasetExport(raster_context, raster_config, time, ssr_pass->HasValidTemporalOutput());
+        QueueSsrDatasetExport(
+            raster_context,
+            raster_config,
+            time,
+            ssr_pass->HasValidTemporalOutput(),
+            stochastic_seed
+        );
 
         // - Cooperative Ops
         processing_image = cooperative_ops_pass->Process(raster_context, raster_config, processing_image);

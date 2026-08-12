@@ -89,7 +89,8 @@ public:
         RasterContext&      context,
         const RasterConfig& ui_config,
         const Camera&       camera,
-        TextureWithHandle   input_image
+        TextureWithHandle   input_image,
+        uint                stochastic_seed
     ) {
         SsrPipelineBindlessParam param{};
         param.clip2world                     = Transpose(camera.GetViewProjectionMatrixInv());
@@ -103,6 +104,8 @@ public:
         param.ssr_step_base                  = ui_config.ssr_step_base;
         param.ssr_sample_count               = ui_config.ssr_sample_count;
         param.ssr_is_enable_jitter           = ui_config.ssr_is_enable_jitter;
+        param.ssr_stochastic_seed =
+            ui_config.ssr_is_stochastic_glossy_enabled ? stochastic_seed : 0u;
         param.ssr_is_force_ground_enable_ssr = ui_config.ssr_is_force_ground_enable_ssr;
         param.ssr_is_ssr_enabled             = ui_config.ssr_is_ssr_enabled ? 1u : 0u;
         param.ssr_is_composite_enabled       = ui_config.ssr_is_composite_enabled ? 1u : 0u;

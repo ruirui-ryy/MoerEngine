@@ -547,6 +547,8 @@ void RasterUI::ShowConfig() {
 
         if (m_config.ssr_is_ssr_enabled == 1) {
             ImGui::Checkbox("Enable Jitter", &m_config.ssr_is_enable_jitter);
+            ImGui::Checkbox("Stochastic Glossy (1 spp)", &m_config.ssr_is_stochastic_glossy_enabled);
+            ImGui::InputInt("Stochastic Seed", &m_config.ssr_stochastic_seed);
             ImGui::Checkbox("Force Ground Enable SSR", &m_config.ssr_is_force_ground_enable_ssr);
             ImGui::SliderInt("Sample Count", &m_config.ssr_sample_count, 1, 64);
             ImGui::SliderFloat("Step Base", &m_config.ssr_step_base, 0.0f, 0.1f);

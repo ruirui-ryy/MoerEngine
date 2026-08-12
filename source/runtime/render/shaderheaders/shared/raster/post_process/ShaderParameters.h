@@ -153,17 +153,23 @@ struct SsrPipelineBindlessParam {
     uint  ssr_sample_count;
     uint  ssr_is_enable_jitter;
 
+    uint  ssr_stochastic_seed;
     uint  ssr_is_force_ground_enable_ssr;
     uint  ssr_is_ssr_enabled;
     uint  ssr_is_composite_enabled;
-    uint  ssr_debug_view;
 
+    uint  ssr_debug_view;
     float ssr_ground_roughness_override;
     uint  color_tex;
     uint  normal_tex;
+
     uint  depth_tex;
     uint  gbuffer_metal_rough_ao;
 };
+
+#ifdef __cplusplus
+static_assert(sizeof(SsrPipelineBindlessParam) == 216);
+#endif
 
 struct SsrTemporalMatrixData {
     float4x4 clip2world;

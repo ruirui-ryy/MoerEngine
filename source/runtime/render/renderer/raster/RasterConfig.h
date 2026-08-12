@@ -263,6 +263,8 @@ struct RasterConfig {
     bool          ssr_is_ssr_enabled                 = false;
     int           ssr_sample_count                   = 32;
     bool          ssr_is_enable_jitter               = true;
+    bool          ssr_is_stochastic_glossy_enabled   = true;
+    int           ssr_stochastic_seed                = 1337;
     bool          ssr_is_force_ground_enable_ssr     = true;
     float         ssr_roughness_threshold            = 0.5;
     float         ssr_metallic_threshold             = 0.5;
