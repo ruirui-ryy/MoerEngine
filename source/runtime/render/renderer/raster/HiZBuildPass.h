@@ -25,7 +25,7 @@ public:
         m_pso = context.manager.Compute<HiZBuildPipeline>("pipelines/raster/culling/HiZBuild.comp.hlsl");
     }
 
-    void Process(RasterContext& context, RasterConfig&) {
+    void Process(RasterContext& context, RasterConfig& config) {
         if (context.textures.hiz_current.tex == nullptr) {
             return;
         }
@@ -40,11 +40,13 @@ public:
                                   TextureView dst_view,
                                   const uint2 src_size,
                                   const uint2 dst_size,
-                                  bool        is_mip0) {
+                                  bool        is_mip0,
+                                  bool        reduce_max) {
             HiZBuildParam param{};
-            param.src_size = src_size;
-            param.dst_size = dst_size;
-            param.is_mip0  = is_mip0 ? 1u : 0u;
+            param.src_size  = src_size;
+            param.dst_size  = dst_size;
+            param.is_mip0   = is_mip0 ? 1u : 0u;
+            param.reduce_max = reduce_max ? 1u : 0u;
 
             context.cmd_list.Compute(m_pso, param, src_view, dst_view)
                 .Dispatch(uint3((dst_size.x + 7) / 8, (dst_size.y + 7) / 8, 1), "Build Hi-Z");
@@ -57,7 +59,7 @@ public:
             TextureView dst_view  = context.textures.hiz_current.tex->GetView(0, 1);
             uint2       mip0_size = context.textures.hiz_current.GetSize(0);
 
-            dispatch_build(src_view, dst_view, mip0_size, mip0_size, true);
+            dispatch_build(src_view, dst_view, mip0_size, mip0_size, true, false);
         }
 
         for (uint mip = 1; mip < mip_count; ++mip) {
@@ -66,7 +68,29 @@ public:
             uint2       src_size = context.textures.hiz_current.GetSize(mip - 1);
             uint2       dst_size = context.textures.hiz_current.GetSize(mip);
 
-            dispatch_build(src_view, dst_view, src_size, dst_size, false);
+            dispatch_build(src_view, dst_view, src_size, dst_size, false, false);
+        }
+
+        // The culling pyramid stores the farthest depth. SSR needs the nearest
+        // depth per tile to skip ray segments that are in front of all geometry.
+        if (
+            config.ssr_is_ssr_enabled
+            && config.ssr_is_hiz_enabled
+            && context.textures.ssr_hiz.tex != nullptr
+        ) {
+            const uint ssr_mip_count = context.textures.ssr_hiz.tex->GetNumMips();
+            TextureView src_view = context.textures.depth_nearest_sampler.tex->GetView();
+            TextureView dst_view = context.textures.ssr_hiz.tex->GetView(0, 1);
+            uint2 mip_size = context.textures.ssr_hiz.GetSize(0);
+            dispatch_build(src_view, dst_view, mip_size, mip_size, true, true);
+
+            for (uint mip = 1; mip < ssr_mip_count; ++mip) {
+                src_view = context.textures.ssr_hiz.tex->GetView(static_cast<uint8>(mip - 1), 1);
+                dst_view = context.textures.ssr_hiz.tex->GetView(static_cast<uint8>(mip), 1);
+                const uint2 src_size = context.textures.ssr_hiz.GetSize(mip - 1);
+                const uint2 dst_size = context.textures.ssr_hiz.GetSize(mip);
+                dispatch_build(src_view, dst_view, src_size, dst_size, false, true);
+            }
         }
 
         context.cmd_list.PopScopeWithTimeScope();

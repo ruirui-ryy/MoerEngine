@@ -60,9 +60,11 @@ struct HiZBuildParam {
     uint2 src_size;
     uint2 dst_size;
     uint  is_mip0;
+    uint  reduce_max;
 };
 
 #ifdef __cplusplus
+static_assert(sizeof(HiZBuildParam) == 24);
 }
 #else
 }

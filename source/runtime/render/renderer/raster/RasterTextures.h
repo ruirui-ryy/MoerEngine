@@ -43,6 +43,25 @@ namespace Moer::Render::Raster {
       TexConfig::Default(PF_R16G16B16A16_SFLOAT)                                                                \
           .Usage(E_SAMPLED_COLOR | ETextureUsageFlags::TRANSFER_SRC))                                           \
     X(TexHandle,                                                                                                \
+      ssr_debug_accumulation,                                                                                   \
+      Tex2DTag,                                                                                                 \
+      TexConfig::Default(PF_R32G32B32A32_SFLOAT)                                                                \
+          .Usage(ETextureUsageFlags::SAMPLED | ETextureUsageFlags::UNORDERED_ACCESS))                           \
+    X(TexHandle, ssr_reuse_radiance_0, Tex2DTag,                                                               \
+      TexConfig::Default(PF_R16G16B16A16_SFLOAT)                                                               \
+          .Usage(ETextureUsageFlags::SAMPLED | ETextureUsageFlags::UNORDERED_ACCESS))                           \
+    X(TexHandle, ssr_reuse_radiance_1, Tex2DTag,                                                               \
+      TexConfig::Default(PF_R16G16B16A16_SFLOAT)                                                               \
+          .Usage(ETextureUsageFlags::SAMPLED | ETextureUsageFlags::UNORDERED_ACCESS))                           \
+    X(TexHandle, ssr_reuse_geometry_0, Tex2DTag,                                                               \
+      TexConfig::Default(PF_R16G16B16A16_SFLOAT)                                                               \
+          .Usage(ETextureUsageFlags::SAMPLED | ETextureUsageFlags::UNORDERED_ACCESS))                           \
+    X(TexHandle, ssr_reuse_geometry_1, Tex2DTag,                                                               \
+      TexConfig::Default(PF_R16G16B16A16_SFLOAT)                                                               \
+          .Usage(ETextureUsageFlags::SAMPLED | ETextureUsageFlags::UNORDERED_ACCESS))                           \
+    X(TexHandle, ssr_reuse_output, Tex2DTag,                                                                   \
+      TexConfig::Default(PF_R16G16B16A16_SFLOAT).Usage(E_SAMPLED_COLOR))                                       \
+    X(TexHandle,                                                                                                \
       ssr_ground_truth_accumulation,                                                                            \
       Tex2DTag,                                                                                                 \
       TexConfig::Default(PF_R32G32B32A32_SFLOAT)                                                                \
@@ -199,6 +218,7 @@ struct RasterTextures {
 
     TextureWithHandle hiz_current;
     TextureWithHandle hiz_previous;
+    TextureWithHandle ssr_hiz;
 
     static uint GetHiZMipCount(const uint2& size) {
         uint max_dim   = size.x > size.y ? size.x : size.y;
@@ -250,6 +270,9 @@ struct RasterTextures {
             AssetTool::CreateRasterResource<Tex2DTag>(
                 hiz_previous, device, "hiz_previous", size, hiz_cfg, false
             );
+            AssetTool::CreateRasterResource<Tex2DTag>(
+                ssr_hiz, device, "ssr_hiz", size, hiz_cfg, false
+            );
         }
     }
 
@@ -288,6 +311,7 @@ struct RasterTextures {
             TexConfig hiz_cfg = CreateHiZConfig(hiz_current.GetSize());
             AssetTool::AllocateRasterResourceHandle(bindless_array, hiz_current, hiz_cfg);
             AssetTool::AllocateRasterResourceHandle(bindless_array, hiz_previous, hiz_cfg);
+            AssetTool::AllocateRasterResourceHandle(bindless_array, ssr_hiz, hiz_cfg);
         }
 
         cmd_list.UpdateBindlessArray(bindless_array);
@@ -313,6 +337,7 @@ struct RasterTextures {
 
         AssetTool::FreeRasterResourceHandle(bindless_array, hiz_current);
         AssetTool::FreeRasterResourceHandle(bindless_array, hiz_previous);
+        AssetTool::FreeRasterResourceHandle(bindless_array, ssr_hiz);
     }
 
     Array<TextureView> GetDisplayableFrameBuffersView() {

@@ -179,8 +179,11 @@ def _build_report(sample: SsrTrainingSample) -> dict[str, Any]:
         for index, name in enumerate(TARGET_CHANNEL_NAMES)
     }
     mask = sample.mask[0] > 0.5
+    masked_noisy = sample.input[:3].transpose(1, 2, 0)[mask]
     masked_target = sample.target.transpose(1, 2, 0)[mask]
     unmasked_target = sample.target.transpose(1, 2, 0)[~mask]
+    masked_noisy_mean = float(masked_noisy.mean()) if masked_noisy.size else 0.0
+    masked_target_mean = float(masked_target.mean()) if masked_target.size else 0.0
     return {
         "frame_directory": str(sample.frame_directory.resolve()),
         "input_shape": list(sample.input.shape),
@@ -188,6 +191,10 @@ def _build_report(sample: SsrTrainingSample) -> dict[str, Any]:
         "mask_shape": list(sample.mask.shape),
         "reinhard_applied": True,
         "history_source": sample.metadata.get("history_source", "unknown"),
+        "ssr_radiance_contract": sample.metadata.get(
+            "ssr_radiance_contract", "legacy_unweighted_hit_radiance"
+        ),
+        "ssr_traversal": sample.metadata.get("ssr_traversal", "legacy_unspecified"),
         "ground_truth_generator": sample.metadata.get(
             "ground_truth_generator", "unknown"
         ),
@@ -198,6 +205,13 @@ def _build_report(sample: SsrTrainingSample) -> dict[str, Any]:
         "mask_ratio": float(mask.mean()),
         "masked_target_nonzero": int(np.count_nonzero(masked_target)),
         "unmasked_target_nonzero": int(np.count_nonzero(unmasked_target)),
+        "masked_noisy_mean": masked_noisy_mean,
+        "masked_target_mean": masked_target_mean,
+        "masked_noisy_to_target_mean_ratio": (
+            masked_noisy_mean / masked_target_mean
+            if masked_target_mean > 1e-8
+            else None
+        ),
         "input_channels": input_stats,
         "target_channels": target_stats,
         "mask": _channel_statistics(sample.mask[0]),
@@ -217,6 +231,8 @@ def _print_report(report: dict[str, Any]) -> None:
         f"({report['mask_ratio'] * 100.0:.2f}%)"
     )
     print(f"History source: {report['history_source']}")
+    print(f"SSR radiance contract: {report['ssr_radiance_contract']}")
+    print(f"SSR traversal: {report['ssr_traversal']}")
     print(
         "GT: "
         f"{report['ground_truth_generator']}, "
@@ -251,6 +267,14 @@ def _print_report(report: dict[str, Any]) -> None:
     print(
         "Target RGB outside reflection mask: "
         f"{report['unmasked_target_nonzero']} nonzero values"
+    )
+    ratio = report["masked_noisy_to_target_mean_ratio"]
+    ratio_text = f"{ratio:.3f}x" if ratio is not None else "undefined"
+    print(
+        "Masked RGB mean: "
+        f"noisy={report['masked_noisy_mean']:.6f}, "
+        f"target={report['masked_target_mean']:.6f}, "
+        f"ratio={ratio_text}"
     )
 
 

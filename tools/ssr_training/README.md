@@ -39,10 +39,67 @@ Input channel order:
 
 New captures default to deterministic stochastic glossy SSR. Each eligible
 pixel samples one GGX visible-normal (VNDF) reflection ray from its primary
-normal, view direction, and roughness. `metadata.json` records
+normal, view direction, and roughness. The screen-space hit color is incident
+radiance; before export it is multiplied by the same `F * G1(L)` VNDF Monte
+Carlo weight used by the path-traced target. Therefore noisy SSR, recurrent
+history, and GT all represent primary indirect-specular contribution rather
+than an unweighted hit color. `metadata.json` records
 `ssr_generator = "ggx_vndf_stochastic_1spp"` and the exact per-frame
-`stochastic_seed`. Extra metadata fields are backward-compatible with the
-current loaders; older ideal-specular exports remain readable.
+`stochastic_seed`. It also records `ssr_rays_per_pixel = 1`,
+`ssr_importance_sampling = "ggx_vndf"`, and
+`ssr_delta_roughness_threshold = 0.01`, and
+`ssr_radiance_contract = "primary_indirect_specular_contribution"` so captures
+can be audited without inferring their sampling contract from filenames.
+Roughness values at or below `0.01` use a delta-mirror compatibility path in
+both realtime SSR and GT. This removes meaningless stochastic and ray-start
+jitter from near-perfect-mirror diagnostics.
+
+The editor's `Reflection Display Intensity` and `Composite Ground Truth Reference`
+controls are display-only diagnostics. They scale or replace the reflection used
+by the final on-screen composite, but do not modify stochastic SSR tensors,
+temporal history, ground-truth accumulation, or exported training data. Keep the
+intensity at `1.0x` when comparing physical brightness. The UI permits up to
+`64.0x` for visibility diagnosis and art-directed presentation; this gain remains
+strictly downstream of the physical SSR or neural output.
+
+`Composite Accumulated 1spp Reference` forms an independent FP32 running average
+of the raw stochastic SSR contribution, including zero contribution on ray
+misses. It is intended to verify Monte Carlo convergence before training. Camera,
+scene, resolution, or relevant SSR parameter changes reset the average. Temporal
+AA and sequence capture suspend it. The target-frame limit only stops further
+updates; this diagnostic texture and its frame counter are not exported and do
+not replace either recurrent history tensor.
+
+The realtime path can additionally use `Hi-Z Ray Traversal`, `Spatial Ray
+Reuse`, and `Temporal Ray Reuse`. Hi-Z builds a separate nearest-depth pyramid
+for reverse-Z SSR; the existing farthest-depth culling pyramid is left intact.
+An unresolved Hi-Z ray currently falls back to the linear marcher so enabling
+the acceleration structure cannot remove a reflection. This correctness guard
+may reduce the expected Hi-Z speedup until all traversal miss cases are fixed.
+The reuse pass applies depth/normal/roughness-compatible neighborhood reuse and
+geometry-validated temporal reprojection to the final display. This is a biased
+low-variance realtime preview/baseline, not a replacement for the paper's neural
+reconstruction. Raw `ssr_radiance`, hit/lobe features, recurrent reprojection
+inputs, and exports remain the original one-ray samples. New metadata records
+`ssr_traversal` so Hi-Z and legacy linear-march captures can be audited.
+
+`Force Ground Enable SSR` bypasses the normal metallic/roughness eligibility
+test for upward-facing pixels; it does not make the material metallic. Ground
+classification uses the normal-mapped GBuffer normal and the configurable
+`Ground Normal Y Threshold` (default `0.9`). `Ground Roughness Override = -1`
+uses the material roughness, while `0.05`-`0.10` provides a temporary
+mirror-like tracing/GT test without editing the source scene. Automatic dataset
+roughness randomization may replace this value during capture and restores `-1`
+after the capture workflow.
+Because normal maps tilt the shading normal away from world up, a threshold of
+about `0.5`-`0.7` is more suitable when the entire Sponza floor must receive the
+override. This threshold is a diagnostic heuristic, not a geometric ground ID.
+
+Exports without `ssr_radiance_contract` contain the legacy unweighted hit
+radiance. They remain structurally readable for inspection, but must not be
+mixed into training with contribution-space captures or used as supervision
+against the current indirect-specular GT. `SsrSequenceDataset` rejects these
+legacy sequences with an explicit re-export error.
 
 All HDR color tensors use the same Reinhard transform. Invalid SSR and history
 colors are zeroed using their exported validity channels. Auxiliary features
@@ -163,7 +220,7 @@ Returned tensors:
 At recurrent step `t`, warp the previous network prediction with both grids,
 apply the corresponding validity masks, and concatenate the resulting six
 history channels with `current[t]`. This reconstructs the paper's 15-channel
-input without treating the exported raw-history colors as network feedback.
+input without treating the exported renderer-history colors as network feedback.
 `build_recurrent_input()` implements this operation with
 `grid_sample(..., align_corners=False)`.
 

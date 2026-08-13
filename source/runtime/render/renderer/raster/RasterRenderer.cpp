@@ -123,6 +123,7 @@ struct SsrDatasetReadback {
     uint                    sequence_frame_index = 0;
     uint                    sequence_length      = 0;
     bool                    stochastic_glossy_enabled = false;
+    bool                    hiz_traversal_enabled     = false;
     uint32                  stochastic_seed           = 0;
     SsrCameraPose           camera_pose{};
     SsrDatasetRandomization randomization{};
@@ -355,7 +356,7 @@ void EnqueueSsrInputReadbacks(RasterContext& context, const SharedPtr<SsrDataset
         context,
         readback,
         "ssr_radiance",
-        R"(["raw_reflection_r","raw_reflection_g","raw_reflection_b","hit_mask"])",
+        R"(["indirect_specular_sample_r","indirect_specular_sample_g","indirect_specular_sample_b","hit_mask"])",
         context.textures.ssr_radiance
     );
     EnqueueSsrTextureReadback(
@@ -477,11 +478,22 @@ void ScheduleSsrDatasetWrite(RasterContext& context, const SharedPtr<SsrDatasetR
                      << "  \"ssr_generator\": \""
                      << (readback->stochastic_glossy_enabled ? "ggx_vndf_stochastic_1spp" : "ideal_specular")
                      << "\",\n"
+                     << "  \"ssr_rays_per_pixel\": 1,\n"
+                     << "  \"ssr_importance_sampling\": \""
+                     << (readback->stochastic_glossy_enabled ? "ggx_vndf" : "none") << "\",\n"
+                     << "  \"ssr_delta_roughness_threshold\": 0.01,\n"
+                     << "  \"ssr_radiance_contract\": \"primary_indirect_specular_contribution\",\n"
+                     << "  \"ssr_incident_radiance_source\": \"screen_color_at_hit\",\n"
+                     << "  \"ssr_traversal\": \""
+                     << (readback->hiz_traversal_enabled
+                             ? "reverse_z_hiz_nearest_with_linear_fallback"
+                             : "linear_march")
+                     << "\",\n"
                      << "  \"stochastic_seed\": " << readback->stochastic_seed << ",\n"
                      << "  \"dtype\": \"float16\",\n"
                      << "  \"endianness\": \"little\",\n"
                      << "  \"color_space\": \"linear_hdr\",\n"
-                     << "  \"history_source\": \"previous_raw_ssr_radiance\",\n"
+                     << "  \"history_source\": \"previous_primary_indirect_specular_contribution\",\n"
                      << "  \"ground_truth_included\": true,\n"
                      << "  \"ground_truth_generator\": \"multi_bounce_nee_path_traced_specular_reference\",\n"
                      << "  \"ground_truth_spp\": " << readback->ground_truth_spp << ",\n"
@@ -528,6 +540,7 @@ void QueueSsrDatasetExport(
         static_cast<uint>(std::max(config.ssr_gt_max_path_bounces, 1));
     readback->history_valid    = temporal_output_valid;
     readback->stochastic_glossy_enabled = config.ssr_is_stochastic_glossy_enabled;
+    readback->hiz_traversal_enabled     = config.ssr_is_hiz_enabled;
     readback->stochastic_seed           = stochastic_seed;
     readback->output_directory = ConfigManager::GetInstance().GetWorkspacePath() / "saved" / "ssr_dataset" /
                                  std::format("frame_{:06}", frame_index);
@@ -546,6 +559,7 @@ void ScheduleSsrSequenceManifestWrite(
     uint                    ground_truth_max_path_bounces,
     uint                    recording_stride,
     bool                    stochastic_glossy_enabled,
+    bool                    hiz_traversal_enabled,
     uint32                  stochastic_seed_base,
     SsrDatasetRandomization randomization
 ) {
@@ -555,6 +569,7 @@ void ScheduleSsrSequenceManifestWrite(
                                   ground_truth_max_path_bounces,
                                   recording_stride,
                                   stochastic_glossy_enabled,
+                                  hiz_traversal_enabled,
                                   stochastic_seed_base,
                                   randomization = std::move(randomization)]() {
         LambdaTask::Create([
@@ -564,6 +579,7 @@ void ScheduleSsrSequenceManifestWrite(
             ground_truth_max_path_bounces,
             recording_stride,
             stochastic_glossy_enabled,
+            hiz_traversal_enabled,
             stochastic_seed_base,
             randomization
         ]() {
@@ -594,6 +610,17 @@ void ScheduleSsrSequenceManifestWrite(
                      << "  \"first_frame_history_valid\": false,\n"
                      << "  \"ssr_generator\": \""
                      << (stochastic_glossy_enabled ? "ggx_vndf_stochastic_1spp" : "ideal_specular")
+                     << "\",\n"
+                     << "  \"ssr_rays_per_pixel\": 1,\n"
+                     << "  \"ssr_importance_sampling\": \""
+                     << (stochastic_glossy_enabled ? "ggx_vndf" : "none") << "\",\n"
+                     << "  \"ssr_delta_roughness_threshold\": 0.01,\n"
+                     << "  \"ssr_radiance_contract\": \"primary_indirect_specular_contribution\",\n"
+                     << "  \"ssr_incident_radiance_source\": \"screen_color_at_hit\",\n"
+                     << "  \"ssr_traversal\": \""
+                     << (hiz_traversal_enabled
+                             ? "reverse_z_hiz_nearest_with_linear_fallback"
+                             : "linear_march")
                      << "\",\n"
                      << "  \"stochastic_seed_base\": " << stochastic_seed_base << ",\n"
                      << "  \"stochastic_seed_derivation\": "
@@ -1144,6 +1171,8 @@ bool RasterRenderer::RunSingle(const SharedPtr<EditorConfig> editor_config, cons
             ssr_pass->InvalidateHistory();
         }
         if (scene_tick_state) {
+            ssr_pass->InvalidateDebugAccumulation();
+            ssr_pass->InvalidateRayReuse();
             ssr_ground_truth_pass->Invalidate(raster_config);
             const bool received_only_expected_material_update =
                 sequence_expected_material_update && scene_tick_state.updated_material &&
@@ -1247,6 +1276,7 @@ bool RasterRenderer::RunSingle(const SharedPtr<EditorConfig> editor_config, cons
             readback->sequence_frame_index = sequence_capture.capture_index;
             readback->sequence_length      = static_cast<uint>(sequence_capture.poses.size());
             readback->stochastic_glossy_enabled = raster_config.ssr_is_stochastic_glossy_enabled;
+            readback->hiz_traversal_enabled     = raster_config.ssr_is_hiz_enabled;
             readback->stochastic_seed           = stochastic_seed;
             readback->camera_pose          = sequence_capture.poses[sequence_capture.capture_index];
             readback->randomization        = sequence_capture.active_randomization;
@@ -1292,6 +1322,7 @@ bool RasterRenderer::RunSingle(const SharedPtr<EditorConfig> editor_config, cons
                     readback->ground_truth_max_path_bounces,
                     static_cast<uint>(raster_config.ssr_sequence_record_stride),
                     raster_config.ssr_is_stochastic_glossy_enabled,
+                    raster_config.ssr_is_hiz_enabled,
                     static_cast<uint32>(raster_config.ssr_stochastic_seed),
                     sequence_capture.active_randomization
                 );

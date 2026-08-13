@@ -526,7 +526,48 @@ void RasterUI::ShowConfig() {
         }
         draw_border();
 
-        ImGui::Checkbox("Composite SSR", &m_config.ssr_is_composite_enabled);
+        ImGui::Checkbox("Composite Reflection", &m_config.ssr_is_composite_enabled);
+        ImGui::SliderFloat(
+            "Reflection Display Intensity",
+            &m_config.ssr_display_intensity,
+            0.0f,
+            64.0f,
+            "%.2fx"
+        );
+        ImGui::TextDisabled(
+            "1.0x = physical comparison; higher values are display/art direction only. "
+            "Does not affect tensors, history, GT, or exports."
+        );
+        ImGui::Checkbox(
+            "Composite Accumulated 1spp Reference",
+            &m_config.ssr_is_debug_accumulation_enabled
+        );
+        ImGui::BeginDisabled(!m_config.ssr_is_debug_accumulation_enabled);
+        ImGui::SliderInt(
+            "Accumulation Target Frames",
+            &m_config.ssr_debug_accumulation_target_frames,
+            16,
+            4096
+        );
+        if (ImGui::Button("Reset 1spp Accumulation")) {
+            m_config.ssr_debug_accumulation_reset_requested = true;
+        }
+        ImGui::SameLine();
+        ImGui::Text("%u frames", m_config.ssr_debug_accumulated_frames);
+        ImGui::EndDisabled();
+        if (
+            m_config.ssr_is_debug_accumulation_enabled
+            && !m_config.ssr_is_stochastic_glossy_enabled
+        ) {
+            ImGui::TextDisabled("Enable Stochastic Glossy (1 spp) to accumulate its expected value.");
+        } else if (
+            m_config.ssr_is_debug_accumulation_enabled
+            && m_config.aa_mode == EAaMode::SMAA_T2X
+        ) {
+            ImGui::TextDisabled("Use a non-temporal AA mode so the fixed-camera reference can converge.");
+        } else if (m_config.ssr_is_debug_accumulation_enabled) {
+            ImGui::TextDisabled("Keep the camera and scene still; changes reset the running average.");
+        }
 
         static const char* ssr_debug_view_names[] = {
             "None",
@@ -548,9 +589,68 @@ void RasterUI::ShowConfig() {
         if (m_config.ssr_is_ssr_enabled == 1) {
             ImGui::Checkbox("Enable Jitter", &m_config.ssr_is_enable_jitter);
             ImGui::Checkbox("Stochastic Glossy (1 spp)", &m_config.ssr_is_stochastic_glossy_enabled);
+            ImGui::Checkbox("Hi-Z Ray Traversal", &m_config.ssr_is_hiz_enabled);
+            ImGui::BeginDisabled(!m_config.ssr_is_hiz_enabled);
+            ImGui::SliderInt("Hi-Z Maximum Mip", &m_config.ssr_hiz_max_mip, 0, 10);
+            ImGui::EndDisabled();
+            ImGui::Checkbox("Spatial Ray Reuse", &m_config.ssr_is_spatial_reuse_enabled);
+            ImGui::Checkbox("Temporal Ray Reuse", &m_config.ssr_is_temporal_reuse_enabled);
+            ImGui::BeginDisabled(
+                !m_config.ssr_is_spatial_reuse_enabled
+                && !m_config.ssr_is_temporal_reuse_enabled
+            );
+            ImGui::SliderInt("Reuse Spatial Radius", &m_config.ssr_reuse_spatial_radius, 0, 2);
+            ImGui::SliderInt("Reuse Maximum History", &m_config.ssr_reuse_max_history, 1, 64);
+            ImGui::SliderFloat(
+                "Reuse Depth Threshold",
+                &m_config.ssr_reuse_depth_threshold,
+                0.0001f,
+                0.02f,
+                "%.4f"
+            );
+            ImGui::SliderFloat(
+                "Reuse Normal Threshold",
+                &m_config.ssr_reuse_normal_threshold,
+                0.5f,
+                1.0f,
+                "%.3f"
+            );
+            ImGui::SliderFloat(
+                "Reuse Roughness Threshold",
+                &m_config.ssr_reuse_roughness_threshold,
+                0.01f,
+                0.5f,
+                "%.3f"
+            );
+            if (ImGui::Button("Reset Ray Reuse History")) {
+                m_config.ssr_reuse_reset_requested = true;
+            }
+            ImGui::SameLine();
+            ImGui::Text("%u frames", m_config.ssr_reuse_history_frames);
+            ImGui::EndDisabled();
+            ImGui::TextDisabled("Reuse affects display only; raw 1spp tensors and exports stay unchanged.");
             ImGui::InputInt("Stochastic Seed", &m_config.ssr_stochastic_seed);
             ImGui::Checkbox("Force Ground Enable SSR", &m_config.ssr_is_force_ground_enable_ssr);
-            ImGui::SliderInt("Sample Count", &m_config.ssr_sample_count, 1, 64);
+            ImGui::BeginDisabled(!m_config.ssr_is_force_ground_enable_ssr);
+            ImGui::SliderFloat(
+                "Ground Normal Y Threshold",
+                &m_config.ssr_ground_normal_threshold,
+                0.5f,
+                1.0f,
+                "%.3f"
+            );
+            ImGui::SliderFloat(
+                "Ground Roughness Override",
+                &m_config.ssr_dataset_ground_roughness_override,
+                -1.0f,
+                1.0f,
+                "%.3f"
+            );
+            ImGui::TextDisabled("Threshold uses the normal-mapped shading normal; try 0.5-0.7 for Sponza floor.");
+            ImGui::TextDisabled("Roughness -1 uses the material; <=0.01 is treated as a delta-mirror test.");
+            ImGui::EndDisabled();
+            ImGui::TextDisabled("Rays Per Pixel: 1");
+            ImGui::SliderInt("Ray March Steps", &m_config.ssr_sample_count, 1, 64);
             ImGui::SliderFloat("Step Base", &m_config.ssr_step_base, 0.0f, 0.1f);
             ImGui::SliderFloat("Roughness Threshold", &m_config.ssr_roughness_threshold, 0.0f, 1.0f);
             ImGui::SliderFloat("Metallic Threshold", &m_config.ssr_metallic_threshold, 0.0f, 1.0f);
@@ -595,6 +695,23 @@ void RasterUI::ShowConfig() {
             const std::string gt_progress_text =
                 std::format("{} / {} spp", m_config.ssr_gt_accumulated_spp, m_config.ssr_gt_target_spp);
             ImGui::ProgressBar(Min(gt_progress, 1.0f), ImVec2(-1.0f, 0.0f), gt_progress_text.c_str());
+            ImGui::BeginDisabled(!m_config.ssr_gt_is_ready);
+            ImGui::Checkbox(
+                "Composite Ground Truth Reference",
+                &m_config.ssr_is_ground_truth_composite_enabled
+            );
+            ImGui::EndDisabled();
+            if (m_config.ssr_is_ground_truth_composite_enabled && !m_config.ssr_gt_is_ready) {
+                ImGui::TextDisabled("GT composite will activate after accumulation completes.");
+            } else if (m_config.ssr_is_ground_truth_composite_enabled) {
+                ImGui::TextDisabled("GT replaces realtime SSR only in the final display composite.");
+            }
+            if (
+                m_config.ssr_is_ground_truth_composite_enabled
+                && m_config.ssr_is_debug_accumulation_enabled
+            ) {
+                ImGui::TextDisabled("GT has display priority over the accumulated 1spp reference.");
+            }
             ImGui::TextDisabled(
                 "Keep camera and scene still while accumulating. "
                 "This is a multi-bounce path-traced reference; no OptiX denoiser."

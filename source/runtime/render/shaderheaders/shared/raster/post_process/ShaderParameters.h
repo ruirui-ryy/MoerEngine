@@ -156,19 +156,25 @@ struct SsrPipelineBindlessParam {
     uint  ssr_stochastic_seed;
     uint  ssr_is_force_ground_enable_ssr;
     uint  ssr_is_ssr_enabled;
-    uint  ssr_is_composite_enabled;
+    uint  ssr_composite_flags;
 
     uint  ssr_debug_view;
     float ssr_ground_roughness_override;
+    float ssr_display_intensity;
     uint  color_tex;
-    uint  normal_tex;
 
+    uint  normal_tex;
     uint  depth_tex;
     uint  gbuffer_metal_rough_ao;
+    uint  ssr_is_hiz_enabled;
+
+    uint  ssr_hiz_mip_count;
+    uint  ssr_hiz_max_mip;
+    float ssr_ground_normal_threshold;
 };
 
 #ifdef __cplusplus
-static_assert(sizeof(SsrPipelineBindlessParam) == 216);
+static_assert(sizeof(SsrPipelineBindlessParam) == 236);
 #endif
 
 struct SsrTemporalMatrixData {
@@ -186,6 +192,43 @@ struct SsrTemporalReprojectionParam {
     uint normal_tex;
     uint history_valid;
 };
+
+struct SsrDebugAccumulationParam {
+    uint accumulated_frames;
+};
+
+#ifdef __cplusplus
+static_assert(sizeof(SsrDebugAccumulationParam) == 4);
+#endif
+
+struct SsrReuseMatrixData {
+    float4x4 clip2world;
+    float4x4 previous_world2clip;
+};
+
+struct SsrReuseParam {
+    uint2 resolution;
+    uint  history_valid;
+    uint  spatial_enabled;
+
+    uint  temporal_enabled;
+    uint  spatial_radius;
+    uint  max_history;
+    float depth_threshold;
+
+    float normal_threshold;
+    float roughness_threshold;
+};
+
+struct SsrReuseCompositeParam {
+    float display_intensity;
+};
+
+#ifdef __cplusplus
+static_assert(sizeof(SsrReuseMatrixData) == 128);
+static_assert(sizeof(SsrReuseParam) == 40);
+static_assert(sizeof(SsrReuseCompositeParam) == 4);
+#endif
 
 struct SsrGroundTruthFrameData {
     uint position_buf_hdl;
@@ -219,11 +262,12 @@ struct SsrGroundTruthParam {
     float  ground_roughness_override;
 
     uint max_path_bounces;
+    float ground_normal_threshold;
 };
 
 #ifdef __cplusplus
 static_assert(sizeof(SsrGroundTruthFrameData) == 48);
-static_assert(sizeof(SsrGroundTruthParam) == 52);
+static_assert(sizeof(SsrGroundTruthParam) == 56);
 #endif
 
 struct SmaaSharedPipelineBindlessParam {

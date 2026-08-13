@@ -96,6 +96,9 @@ public:
                 || std::abs(reference_metallic_threshold - config.ssr_metallic_threshold) > 1e-6f
                 || reference_force_ground != config.ssr_is_force_ground_enable_ssr
                 || std::abs(
+                    reference_ground_normal_threshold - config.ssr_ground_normal_threshold
+                ) > 1e-6f
+                || std::abs(
                     reference_ground_roughness_override
                     - config.ssr_dataset_ground_roughness_override
                 ) > 1e-6f
@@ -124,6 +127,7 @@ public:
             reference_roughness_threshold = config.ssr_roughness_threshold;
             reference_metallic_threshold  = config.ssr_metallic_threshold;
             reference_force_ground = config.ssr_is_force_ground_enable_ssr;
+            reference_ground_normal_threshold = config.ssr_ground_normal_threshold;
             reference_ground_roughness_override =
                 config.ssr_dataset_ground_roughness_override;
             reference_brdf_multi_scatter = config.shading_brdf_enable_multi_scatter;
@@ -196,6 +200,8 @@ public:
         param.preview_exposure         = config.ssr_gt_preview_exposure;
         param.environment_scale        = environment_scale;
         param.ground_roughness_override = config.ssr_dataset_ground_roughness_override;
+        param.ground_normal_threshold =
+            std::clamp(config.ssr_ground_normal_threshold, 0.0f, 1.0f);
         param.max_path_bounces =
             static_cast<uint>(std::max(config.ssr_gt_max_path_bounces, 1));
 
@@ -255,6 +261,7 @@ private:
     float                  reference_roughness_threshold = 0.0f;
     float                  reference_metallic_threshold  = 0.0f;
     bool                   reference_force_ground        = false;
+    float                  reference_ground_normal_threshold = 0.9f;
     float                  reference_ground_roughness_override = -1.0f;
     bool                   reference_brdf_multi_scatter  = false;
     uint                   reference_brdf_ndf            = 0;

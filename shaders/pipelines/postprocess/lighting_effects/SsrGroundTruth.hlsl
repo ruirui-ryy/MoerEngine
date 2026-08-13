@@ -11,6 +11,7 @@ BINDLESS_BINDINGS(3, 2, 4, 5)
 #include "core/math/STL.hlsli"
 #include "pipelines/RasterCommon.hlsli"
 #include "pipelines/raytracing/inline/RaytracingCommon.hlsli"
+#include "pipelines/postprocess/lighting_effects/SsrCommon.hlsli"
 
 [[vk::binding(0, 0)]] ConstantBuffer<Moer::SsrGroundTruthFrameData> frame_data;
 [[vk::binding(1, 0)]] ConstantBuffer<Moer::LightingData> lighting_data;
@@ -59,7 +60,8 @@ bool IsValidRay(RayDesc ray) {
 }
 
 bool IsForcedGroundPixel(float3 normal) {
-    return param.force_ground_enable_ssr != 0 && normal.y + 0.001 >= 1.0;
+    return param.force_ground_enable_ssr != 0
+        && normal.y >= param.ground_normal_threshold;
 }
 
 bool IsReflectiveTrainingPixel(float3 normal, float2 metallic_roughness) {
@@ -459,6 +461,9 @@ float3 SampleGgxReflection(
     float roughness,
     float2 random_uv
 ) {
+    if (roughness <= 0.01) {
+        return normalize(reflect(-view_direction, normal));
+    }
     float3x3 basis = STL::Geometry::GetBasis(normal);
     float3 view_local = STL::Geometry::RotateVector(basis, view_direction);
     float3 half_local = STL::ImportanceSampling::VNDF::GetRay(
@@ -469,33 +474,6 @@ float3 SampleGgxReflection(
     );
     float3 reflected_local = reflect(-view_local, half_local);
     return normalize(STL::Geometry::RotateVectorInverse(basis, reflected_local));
-}
-
-float SmithG1Ggx(float NoX, float roughness) {
-    float alpha = max(roughness * roughness, 0.001);
-    float alpha_squared = alpha * alpha;
-    float denominator =
-        NoX + sqrt(alpha_squared + (1.0 - alpha_squared) * NoX * NoX);
-    return denominator > 1e-6 ? (2.0 * NoX) / denominator : 0.0;
-}
-
-float3 PrimarySpecularSampleWeight(
-    float3 normal,
-    float3 view_direction,
-    float3 light_direction,
-    float3 base_color,
-    float metallic,
-    float roughness
-) {
-    float3 half_vector = normalize(view_direction + light_direction);
-    float VoH = saturate(dot(view_direction, half_vector));
-    float NoL = saturate(dot(normal, light_direction));
-    float3 f0 = lerp(float3(0.04, 0.04, 0.04), base_color, metallic);
-    float3 fresnel = f0 + (1.0 - f0) * pow(1.0 - VoH, 5.0);
-
-    // For a GGX VNDF-sampled half vector, f_s * NoL / pdf reduces to
-    // F * G2 / G1(V). With separable Smith masking this is F * G1(L).
-    return fresnel * SmithG1Ggx(NoL, roughness);
 }
 
 [numthreads(8, 8, 1)]
@@ -595,7 +573,7 @@ void main(uint2 pixel_position : SV_DispatchThreadID) {
             rng
         );
         if (IsFinite3(sample_radiance)) {
-            float3 sample_weight = PrimarySpecularSampleWeight(
+            float3 sample_weight = Ssr::PrimarySpecularSampleWeight(
                 normal,
                 view_direction,
                 direction,

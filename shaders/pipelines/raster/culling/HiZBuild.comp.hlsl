@@ -10,6 +10,9 @@
 [[vk::binding(1, 0)]] RWTexture2D<float> dst_texture;
 
 float reduce_depth(float4 depth) {
+    if (param.reduce_max != 0) {
+        return max(max(depth.x, depth.y), max(depth.z, depth.w));
+    }
 #if HIZ_REVERSE_Z
     return min(min(depth.x, depth.y), min(depth.z, depth.w));
 #else

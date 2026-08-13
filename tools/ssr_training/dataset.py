@@ -75,6 +75,8 @@ REPROJECTION_TENSORS = (
     "ssr_reprojection_geometry",
 )
 
+EXPECTED_SSR_RADIANCE_CONTRACT = "primary_indirect_specular_contribution"
+
 
 @dataclass(frozen=True)
 class SsrTrainingSample:
@@ -586,6 +588,15 @@ def _load_sequence_frame_directories(sequence_directory: Path) -> tuple[Path, ..
         raise ValueError(
             f"Unsupported SSR sequence format in {manifest_path}: "
             f"{manifest.get('format')!r}"
+        )
+    radiance_contract = manifest.get("ssr_radiance_contract")
+    if radiance_contract != EXPECTED_SSR_RADIANCE_CONTRACT:
+        raise ValueError(
+            f"Sequence {manifest_path} uses SSR radiance contract "
+            f"{radiance_contract or 'legacy_unweighted_hit_radiance'!r}; "
+            f"recurrent training requires {EXPECTED_SSR_RADIANCE_CONTRACT!r}. "
+            "Re-export this sequence with the current renderer and do not mix "
+            "legacy hit-radiance captures with contribution-space targets."
         )
     frame_entries = manifest.get("frames")
     if not isinstance(frame_entries, list) or not frame_entries:
