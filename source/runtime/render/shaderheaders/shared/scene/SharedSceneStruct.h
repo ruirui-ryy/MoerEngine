@@ -133,6 +133,10 @@ struct GRtInstance {
     uint     _padding_rt_instance;
 };
 
+#ifdef __cplusplus
+static_assert(sizeof(GRtInstance) == 80, "GRtInstance must match the shader's 80-byte raw-buffer stride");
+#endif
+
 /**
  * GMaterial 和 CMaterial 是一一对应的
  */

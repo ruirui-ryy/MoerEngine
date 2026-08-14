@@ -840,7 +840,8 @@ void GpuScene::InitRaytracingScene(CommandList& cmd_list) {
                     : static_cast<uint>(c_mesh.primitive_entts.size());
 
                 GRtInstance rt_inst{};
-                rt_inst.world_transform       = node.d_world_transform;
+                // Shared matrices are consumed as HLSL column-major values.
+                rt_inst.world_transform       = Transpose(node.d_world_transform);
                 rt_inst.primitive_table_offset = m_mesh_entt_to_primitive_table_offset[renderable.mesh_entt];
                 rt_inst.primitive_count        = leaf_count_for_inst;
                 rt_inst.first_primitive_id     = (c_mesh.primitive_entts.empty())
@@ -931,7 +932,7 @@ void GpuScene::RebuildRaytracingSceneTlas(CommandList& cmd_list) {
                     : static_cast<uint>(c_mesh.primitive_entts.size());
 
                 GRtInstance rt_inst{};
-                rt_inst.world_transform       = node.d_world_transform;
+                rt_inst.world_transform       = Transpose(node.d_world_transform);
                 rt_inst.primitive_table_offset = m_mesh_entt_to_primitive_table_offset[renderable.mesh_entt];
                 rt_inst.primitive_count        = leaf_count_for_inst;
                 rt_inst.first_primitive_id     = (c_mesh.primitive_entts.empty())
@@ -975,7 +976,8 @@ void GpuScene::UpdateRaytracingScene(CommandList& cmd_list) {
 
                 // 同步更新 rt_instance_cache 中的 world_transform
                 if (tlas_instance_idx < m_rt_instance_cache.size()) {
-                    m_rt_instance_cache[tlas_instance_idx].world_transform = node.d_world_transform;
+                    m_rt_instance_cache[tlas_instance_idx].world_transform =
+                        Transpose(node.d_world_transform);
                 }
             }
             tlas_instance_idx++;

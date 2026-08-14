@@ -15,7 +15,6 @@ namespace Moer::Render::Raster {
 class SsrGroundTruthPipeline : public ComputePipeline {
 public:
     DEFINE_COMPUTE_PIPELINE_CLASS(SsrGroundTruthPipeline);
-    DEFINE_SHADER_BUFFER(frame_data);
     DEFINE_SHADER_BUFFER(lighting_data);
     DEFINE_SHADER_TEX(depth_texture);
     DEFINE_SHADER_TEX(normal_texture);
@@ -30,7 +29,6 @@ public:
     DEFINE_SHADER_BINDLESS_ARRAY(bdls);
     DEFINE_SHADER_CONSTANT_STRUCT(SsrGroundTruthParam, param);
     DEFINE_SHADER_ARGS(
-        frame_data,
         lighting_data,
         depth_texture,
         normal_texture,
@@ -52,11 +50,6 @@ public:
     explicit SsrGroundTruthPass(RasterContext& context) {
         pipeline = context.manager.Compute<SsrGroundTruthPipeline>(
             "pipelines/postprocess/lighting_effects/SsrGroundTruth.hlsl"
-        );
-        frame_data_buffer = context.device.CreateBuffer<byte>(
-            "SSR Ground Truth Frame Data",
-            sizeof(SsrGroundTruthFrameData),
-            EBufferUsageFlags::CONSTANT_BUFFER | EBufferUsageFlags::TRANSFER_DST
         );
     }
 
@@ -157,17 +150,7 @@ public:
         const uint samples_this_frame =
             std::min(samples_per_frame, target_spp - config.ssr_gt_accumulated_spp);
 
-        SsrGroundTruthFrameData frame_data{};
         const auto& gpu_scene = context.scene.GetGpuSceneRes();
-        frame_data.position_buf_hdl             = gpu_scene.position_buf.hdl;
-        frame_data.packed_normal_buf_hdl        = gpu_scene.packed_normal_buf.hdl;
-        frame_data.packed_tangent_buf_hdl       = gpu_scene.packed_tangent_buf.hdl;
-        frame_data.texcoord0_buf_hdl            = gpu_scene.texcoord0_buf.hdl;
-        frame_data.index_buf_hdl                = gpu_scene.index_buf.hdl;
-        frame_data.primitive_buf_hdl            = gpu_scene.primitive_buf.hdl;
-        frame_data.material_buf_hdl             = gpu_scene.material_buf.hdl;
-        frame_data.rt_instance_buf_hdl          = gpu_scene.rt_instance_buf.hdl;
-        frame_data.rt_primitive_table_buf_hdl   = gpu_scene.rt_primitive_table_buf.hdl;
         float3 environment_scale = float3(1.0f, 1.0f, 1.0f);
         if (
             config.skybox_exposure_correct_enabled
@@ -179,15 +162,6 @@ public:
                 * directional_light.intensity
                 * std::pow(10.0f, config.skybox_exposure_correct_factor_log10);
         }
-
-        context.cmd_list.CopyFrom(
-            std::span<byte>(
-                reinterpret_cast<byte*>(&frame_data),
-                sizeof(frame_data)
-            ),
-            frame_data_buffer->GetView(),
-            "Upload SSR Ground Truth Frame Data"
-        );
 
         SsrGroundTruthParam param{};
         param.light_buf_hdl            = gpu_scene.light_buf.hdl;
@@ -204,12 +178,22 @@ public:
             std::clamp(config.ssr_ground_normal_threshold, 0.0f, 1.0f);
         param.max_path_bounces =
             static_cast<uint>(std::max(config.ssr_gt_max_path_bounces, 1));
+        // Keep all bindless geometry handles together in push constants. This
+        // avoids matrix/scalar cbuffer packing ambiguity in secondary-ray decode.
+        param.rt_instance_buf_hdl        = gpu_scene.rt_instance_buf.hdl;
+        param.rt_primitive_table_buf_hdl = gpu_scene.rt_primitive_table_buf.hdl;
+        param.position_buf_hdl           = gpu_scene.position_buf.hdl;
+        param.packed_normal_buf_hdl      = gpu_scene.packed_normal_buf.hdl;
+        param.packed_tangent_buf_hdl     = gpu_scene.packed_tangent_buf.hdl;
+        param.texcoord0_buf_hdl          = gpu_scene.texcoord0_buf.hdl;
+        param.index_buf_hdl              = gpu_scene.index_buf.hdl;
+        param.primitive_buf_hdl          = gpu_scene.primitive_buf.hdl;
+        param.material_buf_hdl           = gpu_scene.material_buf.hdl;
 
         const uint2 resolution = uint2(context.textures.ssr_ground_truth.GetSize());
         context.cmd_list
             .Compute(
                 pipeline,
-                frame_data_buffer,
                 context.lighting_data_buffer.buf,
                 context.textures.depth_nearest_sampler.tex->GetView(),
                 context.textures.normal.tex,
@@ -255,7 +239,6 @@ private:
     }
 
     SsrGroundTruthPipeline pipeline;
-    BufferRef              frame_data_buffer;
     Matrix4x4f             reference_view       = Matrix4x4f::Identity();
     Matrix4x4f             reference_projection = Matrix4x4f::Identity();
     float                  reference_roughness_threshold = 0.0f;

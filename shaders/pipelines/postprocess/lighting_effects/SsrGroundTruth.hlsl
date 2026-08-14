@@ -13,18 +13,17 @@ BINDLESS_BINDINGS(3, 2, 4, 5)
 #include "pipelines/raytracing/inline/RaytracingCommon.hlsli"
 #include "pipelines/postprocess/lighting_effects/SsrCommon.hlsli"
 
-[[vk::binding(0, 0)]] ConstantBuffer<Moer::SsrGroundTruthFrameData> frame_data;
-[[vk::binding(1, 0)]] ConstantBuffer<Moer::LightingData> lighting_data;
-[[vk::binding(2, 0)]] Texture2D<float> depth_texture;
-[[vk::binding(3, 0)]] Texture2D<float4> normal_texture;
-[[vk::binding(4, 0)]] Texture2D<float4> metal_rough_ao_texture;
-[[vk::binding(5, 0)]] Texture2D<float4> base_color_texture;
-[[vk::binding(6, 0)]] TextureCube<float4> environment_texture;
-[[vk::binding(7, 0)]] SamplerState environment_sampler;
-[[vk::binding(8, 0)]] RWTexture2D<float4> rw_accumulation;
-[[vk::binding(9, 0)]] RWTexture2D<float4> rw_ground_truth;
-[[vk::binding(10, 0)]] RWTexture2D<float4> rw_ground_truth_preview;
-[[vk::binding(11, 0)]] RaytracingAccelerationStructure tlas;
+[[vk::binding(0, 0)]] ConstantBuffer<Moer::LightingData> lighting_data;
+[[vk::binding(1, 0)]] Texture2D<float> depth_texture;
+[[vk::binding(2, 0)]] Texture2D<float4> normal_texture;
+[[vk::binding(3, 0)]] Texture2D<float4> metal_rough_ao_texture;
+[[vk::binding(4, 0)]] Texture2D<float4> base_color_texture;
+[[vk::binding(5, 0)]] TextureCube<float4> environment_texture;
+[[vk::binding(6, 0)]] SamplerState environment_sampler;
+[[vk::binding(7, 0)]] RWTexture2D<float4> rw_accumulation;
+[[vk::binding(8, 0)]] RWTexture2D<float4> rw_ground_truth;
+[[vk::binding(9, 0)]] RWTexture2D<float4> rw_ground_truth_preview;
+[[vk::binding(10, 0)]] RaytracingAccelerationStructure tlas;
 [[vk::push_constant]] ConstantBuffer<Moer::SsrGroundTruthParam> param;
 
 uint Hash(uint value) {
@@ -74,15 +73,15 @@ bool IsReflectiveTrainingPixel(float3 normal, float2 metallic_roughness) {
 
 Moer::GBufferPassParams GetGeometryParams() {
     Moer::GBufferPassParams result = (Moer::GBufferPassParams)0;
-    result.primitive_buf_hdl            = frame_data.primitive_buf_hdl;
-    result.material_buf_hdl             = frame_data.material_buf_hdl;
-    result.position_buf_hdl             = frame_data.position_buf_hdl;
-    result.packed_normal_buf_hdl        = frame_data.packed_normal_buf_hdl;
-    result.packed_tangent_buf_hdl       = frame_data.packed_tangent_buf_hdl;
-    result.texcoord0_buf_hdl            = frame_data.texcoord0_buf_hdl;
-    result.index_buf_hdl                = frame_data.index_buf_hdl;
-    result.rt_instance_buf_hdl          = frame_data.rt_instance_buf_hdl;
-    result.rt_primitive_table_buf_hdl   = frame_data.rt_primitive_table_buf_hdl;
+    result.primitive_buf_hdl            = param.primitive_buf_hdl;
+    result.material_buf_hdl             = param.material_buf_hdl;
+    result.position_buf_hdl             = param.position_buf_hdl;
+    result.packed_normal_buf_hdl        = param.packed_normal_buf_hdl;
+    result.packed_tangent_buf_hdl       = param.packed_tangent_buf_hdl;
+    result.texcoord0_buf_hdl            = param.texcoord0_buf_hdl;
+    result.index_buf_hdl                = param.index_buf_hdl;
+    result.rt_instance_buf_hdl          = param.rt_instance_buf_hdl;
+    result.rt_primitive_table_buf_hdl   = param.rt_primitive_table_buf_hdl;
     return result;
 }
 

@@ -94,6 +94,29 @@ enum EMaterialAttribute {
 bool IsValidBindlessHandle(uint _handle) {
     return int(_handle) >= 0;
 }
+
+// GRtInstance contains a float4x4 followed by four uints. Loading the whole
+// struct through ByteAddressBuffer.Load<T> lets the compiler choose a matrix
+// layout-dependent struct stride. Use the shared C++ byte layout explicitly so
+// bindless raw-buffer decoding remains identical across DXC/SPIR-V targets.
+static const uint RT_INSTANCE_STRIDE = 80u;
+
+Moer::GRtInstance LoadRtInstance(ArrayBuffer _buffer, uint _instance_idx) {
+    ByteAddressBuffer raw_buffer = _buffer.GetByteAddressBuffer();
+    uint base_offset = _instance_idx * RT_INSTANCE_STRIDE;
+
+    Moer::GRtInstance result = (Moer::GRtInstance)0;
+    result.world_transform[0]       = asfloat(raw_buffer.Load4(base_offset + 0u));
+    result.world_transform[1]       = asfloat(raw_buffer.Load4(base_offset + 16u));
+    result.world_transform[2]       = asfloat(raw_buffer.Load4(base_offset + 32u));
+    result.world_transform[3]       = asfloat(raw_buffer.Load4(base_offset + 48u));
+    result.primitive_table_offset   = raw_buffer.Load(base_offset + 64u);
+    result.primitive_count          = raw_buffer.Load(base_offset + 68u);
+    result.first_primitive_id       = raw_buffer.Load(base_offset + 72u);
+    result._padding_rt_instance     = raw_buffer.Load(base_offset + 76u);
+    return result;
+}
+
 GeometryRecord GetGeometryRecordFrom(
     Moer::GBufferPassParams _param,
     uint _instance_idx,                // = InstanceID()，GRtInstance[] 索引（per-renderable）
@@ -108,7 +131,7 @@ GeometryRecord GetGeometryRecordFrom(
 
     // 1. 加载 GRtInstance → 获取 CPrimitive 映射表偏移和 world_transform
     ArrayBuffer rt_instance_buf = ArrayBuffer(_param.rt_instance_buf_hdl);
-    Moer::GRtInstance rt_inst   = rt_instance_buf.Load<Moer::GRtInstance>(_instance_idx);
+    Moer::GRtInstance rt_inst   = LoadRtInstance(rt_instance_buf, _instance_idx);
 
     // 2. 通过 GeometryIndex 查映射表 → 获取 primitive_id
     // GeometryIndex() = 命中的 CPrimitive 在 CMesh.primitive_entts 中的下标。
