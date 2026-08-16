@@ -555,22 +555,26 @@ void main(uint2 pixel_position : SV_DispatchThreadID) {
         uint global_sample_index = param.accumulated_spp + sample_index;
         uint rng = Hash(pixel_index ^ Hash(global_sample_index + 1u));
         float2 random_uv = float2(Random01(rng), Random01(rng));
-        float3 direction = SampleGgxReflection(
-            normal,
-            view_direction,
-            primary_roughness,
-            random_uv
-        );
+        float3 direction = param.constant_incident_radiance_test != 0
+            ? normalize(reflect(-view_direction, normal))
+            : SampleGgxReflection(
+                normal,
+                view_direction,
+                primary_roughness,
+                random_uv
+            );
         accumulation.a += 1.0;
         if (!IsFinite3(direction) || dot(direction, normal) <= 0.0) {
             continue;
         }
 
-        float3 sample_radiance = TracePath(
-            primary_position + normal * 0.002,
-            direction,
-            rng
-        );
+        float3 sample_radiance = param.constant_incident_radiance_test != 0
+            ? float3(1.0, 1.0, 1.0)
+            : TracePath(
+                primary_position + normal * 0.002,
+                direction,
+                rng
+            );
         if (IsFinite3(sample_radiance)) {
             float3 sample_weight = Ssr::PrimarySpecularSampleWeight(
                 normal,

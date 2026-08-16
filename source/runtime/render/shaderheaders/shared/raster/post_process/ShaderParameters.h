@@ -171,10 +171,11 @@ struct SsrPipelineBindlessParam {
     uint  ssr_hiz_mip_count;
     uint  ssr_hiz_max_mip;
     float ssr_ground_normal_threshold;
+    uint  ssr_constant_incident_radiance_test;
 };
 
 #ifdef __cplusplus
-static_assert(sizeof(SsrPipelineBindlessParam) == 236);
+static_assert(sizeof(SsrPipelineBindlessParam) == 240);
 #endif
 
 struct SsrTemporalMatrixData {
@@ -257,10 +258,11 @@ struct SsrGroundTruthParam {
     uint index_buf_hdl;
     uint primitive_buf_hdl;
     uint material_buf_hdl;
+    uint constant_incident_radiance_test;
 };
 
 #ifdef __cplusplus
-static_assert(sizeof(SsrGroundTruthParam) == 92);
+static_assert(sizeof(SsrGroundTruthParam) == 96);
 #endif
 
 struct SmaaSharedPipelineBindlessParam {

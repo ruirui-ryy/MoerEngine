@@ -124,6 +124,7 @@ struct SsrDatasetReadback {
     uint                    sequence_length      = 0;
     bool                    stochastic_glossy_enabled = false;
     bool                    hiz_traversal_enabled     = false;
+    bool                    constant_incident_radiance_test = false;
     uint32                  stochastic_seed           = 0;
     SsrCameraPose           camera_pose{};
     SsrDatasetRandomization randomization{};
@@ -483,7 +484,15 @@ void ScheduleSsrDatasetWrite(RasterContext& context, const SharedPtr<SsrDatasetR
                      << (readback->stochastic_glossy_enabled ? "ggx_vndf" : "none") << "\",\n"
                      << "  \"ssr_delta_roughness_threshold\": 0.01,\n"
                      << "  \"ssr_radiance_contract\": \"primary_indirect_specular_contribution\",\n"
-                     << "  \"ssr_incident_radiance_source\": \"screen_color_at_hit\",\n"
+                     << "  \"ssr_incident_radiance_source\": \""
+                     << (readback->constant_incident_radiance_test
+                             ? "diagnostic_constant_white"
+                             : "screen_color_at_hit")
+                     << "\",\n"
+                     << "  \"diagnostic_constant_incident_radiance\": "
+                     << (readback->constant_incident_radiance_test ? "true" : "false") << ",\n"
+                     << "  \"raster_direct_lighting_contract\": "
+                        "\"gt_aligned_diffuse_specular\",\n"
                      << "  \"ssr_traversal\": \""
                      << (readback->hiz_traversal_enabled
                              ? "reverse_z_hiz_nearest_with_linear_fallback"
@@ -541,6 +550,8 @@ void QueueSsrDatasetExport(
     readback->history_valid    = temporal_output_valid;
     readback->stochastic_glossy_enabled = config.ssr_is_stochastic_glossy_enabled;
     readback->hiz_traversal_enabled     = config.ssr_is_hiz_enabled;
+    readback->constant_incident_radiance_test =
+        config.ssr_constant_incident_radiance_test;
     readback->stochastic_seed           = stochastic_seed;
     readback->output_directory = ConfigManager::GetInstance().GetWorkspacePath() / "saved" / "ssr_dataset" /
                                  std::format("frame_{:06}", frame_index);
@@ -560,6 +571,7 @@ void ScheduleSsrSequenceManifestWrite(
     uint                    recording_stride,
     bool                    stochastic_glossy_enabled,
     bool                    hiz_traversal_enabled,
+    bool                    constant_incident_radiance_test,
     uint32                  stochastic_seed_base,
     SsrDatasetRandomization randomization
 ) {
@@ -570,6 +582,7 @@ void ScheduleSsrSequenceManifestWrite(
                                   recording_stride,
                                   stochastic_glossy_enabled,
                                   hiz_traversal_enabled,
+                                  constant_incident_radiance_test,
                                   stochastic_seed_base,
                                   randomization = std::move(randomization)]() {
         LambdaTask::Create([
@@ -580,6 +593,7 @@ void ScheduleSsrSequenceManifestWrite(
             recording_stride,
             stochastic_glossy_enabled,
             hiz_traversal_enabled,
+            constant_incident_radiance_test,
             stochastic_seed_base,
             randomization
         ]() {
@@ -616,7 +630,15 @@ void ScheduleSsrSequenceManifestWrite(
                      << (stochastic_glossy_enabled ? "ggx_vndf" : "none") << "\",\n"
                      << "  \"ssr_delta_roughness_threshold\": 0.01,\n"
                      << "  \"ssr_radiance_contract\": \"primary_indirect_specular_contribution\",\n"
-                     << "  \"ssr_incident_radiance_source\": \"screen_color_at_hit\",\n"
+                     << "  \"ssr_incident_radiance_source\": \""
+                     << (constant_incident_radiance_test
+                             ? "diagnostic_constant_white"
+                             : "screen_color_at_hit")
+                     << "\",\n"
+                     << "  \"diagnostic_constant_incident_radiance\": "
+                     << (constant_incident_radiance_test ? "true" : "false") << ",\n"
+                     << "  \"raster_direct_lighting_contract\": "
+                        "\"gt_aligned_diffuse_specular\",\n"
                      << "  \"ssr_traversal\": \""
                      << (hiz_traversal_enabled
                              ? "reverse_z_hiz_nearest_with_linear_fallback"
@@ -695,6 +717,7 @@ public:
     uint                            capture_index         = 0;
     std::filesystem::path           output_directory;
     SsrCameraPose                   original_camera{};
+    float                           original_ground_roughness_override = -1.0f;
     Array<SsrMaterialRandomization> original_materials;
     SsrDatasetRandomization         active_randomization{};
     uint                            variation_index = 0;
@@ -974,6 +997,8 @@ bool RasterRenderer::RunSingle(const SharedPtr<EditorConfig> editor_config, cons
             if (raster_config.ssr_sequence_is_capturing) {
                 ApplySsrCameraPose(camera, sequence_capture.original_camera);
                 RestoreSsrDatasetMaterials(scene, sequence_capture.original_materials);
+                raster_config.ssr_dataset_ground_roughness_override =
+                    sequence_capture.original_ground_roughness_override;
                 if (!sequence_capture.recorded_poses.empty()) {
                     sequence_capture.poses = sequence_capture.recorded_poses;
                 }
@@ -983,7 +1008,6 @@ bool RasterRenderer::RunSingle(const SharedPtr<EditorConfig> editor_config, cons
             sequence_capture.current_readback.reset();
             sequence_capture.original_materials.clear();
             sequence_capture.active_randomization        = {};
-            raster_config.ssr_dataset_ground_roughness_override = -1.0f;
             raster_config.ssr_sequence_is_recording      = false;
             raster_config.ssr_sequence_is_capturing      = false;
             raster_config.ssr_sequence_capture_variation = 0;
@@ -1002,7 +1026,6 @@ bool RasterRenderer::RunSingle(const SharedPtr<EditorConfig> editor_config, cons
             raster_config.ssr_sequence_recorded_frames   = 0;
             raster_config.ssr_sequence_capture_frame     = 0;
             raster_config.ssr_sequence_capture_variation = 0;
-            raster_config.ssr_dataset_ground_roughness_override = -1.0f;
             raster_config.ssr_sequence_is_recording      = true;
             raster_config.ssr_sequence_is_capturing      = false;
             LOG_INFO(
@@ -1056,6 +1079,8 @@ bool RasterRenderer::RunSingle(const SharedPtr<EditorConfig> editor_config, cons
             } else {
                 sequence_capture.original_camera = CaptureSsrCameraPose(camera);
                 sequence_capture.recorded_poses  = sequence_capture.poses;
+                sequence_capture.original_ground_roughness_override =
+                    raster_config.ssr_dataset_ground_roughness_override;
                 if (
                     raster_config.ssr_dataset_randomization_enabled &&
                     raster_config.ssr_dataset_randomize_base_color
@@ -1099,6 +1124,10 @@ bool RasterRenderer::RunSingle(const SharedPtr<EditorConfig> editor_config, cons
                 sequence_capture.variation_index,
                 sequence_capture.variation_count
             );
+            if (sequence_capture.active_randomization.ground_roughness_override < 0.0f) {
+                sequence_capture.active_randomization.ground_roughness_override =
+                    sequence_capture.original_ground_roughness_override;
+            }
             raster_config.ssr_dataset_ground_roughness_override =
                 sequence_capture.active_randomization.ground_roughness_override;
             sequence_capture.poses = ApplySsrCameraRandomization(
@@ -1144,7 +1173,8 @@ bool RasterRenderer::RunSingle(const SharedPtr<EditorConfig> editor_config, cons
             sequence_capture.poses = sequence_capture.recorded_poses;
             sequence_capture.original_materials.clear();
             sequence_capture.active_randomization        = {};
-            raster_config.ssr_dataset_ground_roughness_override = -1.0f;
+            raster_config.ssr_dataset_ground_roughness_override =
+                sequence_capture.original_ground_roughness_override;
             sequence_capture.phase                       = SsrSequenceCaptureState::Phase::IDLE;
             raster_config.ssr_sequence_is_capturing      = false;
             raster_config.ssr_sequence_capture_variation = 0;
@@ -1188,7 +1218,8 @@ bool RasterRenderer::RunSingle(const SharedPtr<EditorConfig> editor_config, cons
                 sequence_capture.current_readback.reset();
                 sequence_capture.original_materials.clear();
                 sequence_capture.active_randomization        = {};
-                raster_config.ssr_dataset_ground_roughness_override = -1.0f;
+                raster_config.ssr_dataset_ground_roughness_override =
+                    sequence_capture.original_ground_roughness_override;
                 raster_config.ssr_sequence_is_capturing      = false;
                 raster_config.ssr_sequence_capture_variation = 0;
                 raster_config.ssr_gt_generation_requested    = false;
@@ -1277,6 +1308,8 @@ bool RasterRenderer::RunSingle(const SharedPtr<EditorConfig> editor_config, cons
             readback->sequence_length      = static_cast<uint>(sequence_capture.poses.size());
             readback->stochastic_glossy_enabled = raster_config.ssr_is_stochastic_glossy_enabled;
             readback->hiz_traversal_enabled     = raster_config.ssr_is_hiz_enabled;
+            readback->constant_incident_radiance_test =
+                raster_config.ssr_constant_incident_radiance_test;
             readback->stochastic_seed           = stochastic_seed;
             readback->camera_pose          = sequence_capture.poses[sequence_capture.capture_index];
             readback->randomization        = sequence_capture.active_randomization;
@@ -1323,6 +1356,7 @@ bool RasterRenderer::RunSingle(const SharedPtr<EditorConfig> editor_config, cons
                     static_cast<uint>(raster_config.ssr_sequence_record_stride),
                     raster_config.ssr_is_stochastic_glossy_enabled,
                     raster_config.ssr_is_hiz_enabled,
+                    raster_config.ssr_constant_incident_radiance_test,
                     static_cast<uint32>(raster_config.ssr_stochastic_seed),
                     sequence_capture.active_randomization
                 );

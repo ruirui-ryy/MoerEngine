@@ -243,6 +243,12 @@ void RasterUI::ShowConfig() {
                 ImGui::Checkbox("Light Source is IBL", &m_config.shading_brdf_G_is_ibl);
             }
             ImGui::Dummy(ImVec2(0.0f, 5.0f));
+
+            ImGui::TextDisabled(
+                "Directional and point lights use the GT-aligned GGX diffuse + specular path. "
+                "Legacy BRDF controls remain for unsupported light types only."
+            );
+
         }
 
         ImGui::Separator();
@@ -654,6 +660,26 @@ void RasterUI::ShowConfig() {
             ImGui::SliderFloat("Step Base", &m_config.ssr_step_base, 0.0f, 0.1f);
             ImGui::SliderFloat("Roughness Threshold", &m_config.ssr_roughness_threshold, 0.0f, 1.0f);
             ImGui::SliderFloat("Metallic Threshold", &m_config.ssr_metallic_threshold, 0.0f, 1.0f);
+
+            ImGui::SeparatorText("Radiance Contract Tests");
+            ImGui::BeginDisabled(
+                m_config.ssr_sequence_is_recording || m_config.ssr_sequence_is_capturing
+            );
+            if (ImGui::Checkbox(
+                    "Constant White Incident Radiance Test",
+                    &m_config.ssr_constant_incident_radiance_test
+                )) {
+                m_config.ssr_debug_accumulation_reset_requested = true;
+                m_config.ssr_reuse_reset_requested              = true;
+                m_config.ssr_gt_accumulated_spp                 = 0;
+                m_config.ssr_gt_is_generating                   = false;
+                m_config.ssr_gt_is_ready                        = false;
+            }
+            ImGui::EndDisabled();
+            ImGui::TextDisabled(
+                "Diagnostic export only: replaces SSR hit radiance and GT traced radiance with 1. "
+                "Also forces the same ideal-mirror direction; GT 1 spp is sufficient."
+            );
 
             ImGui::Separator();
             ImGui::Text("Ground Truth Reference");

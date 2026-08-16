@@ -666,7 +666,8 @@ SsrHit evaluate_ssr(float2 uv, uint2 pixel) {
     bool valid_trace_direction = true;
     float3 random_sample = float3(0.0, 0.0, 0.0);
     bool use_stochastic_direction =
-        param.ssr_stochastic_seed != 0
+        param.ssr_constant_incident_radiance_test == 0
+        && param.ssr_stochastic_seed != 0
         && roughness > SSR_DELTA_ROUGHNESS_THRESHOLD;
     if (use_stochastic_direction) {
         // One random triple is generated per pixel and frame. XY selects the
@@ -727,6 +728,9 @@ SsrHit evaluate_ssr(float2 uv, uint2 pixel) {
         );
     }
     if (result.valid) {
+        if (param.ssr_constant_incident_radiance_test != 0) {
+            result.radiance = float3(1.0, 1.0, 1.0);
+        }
         float3 base_color =
             base_color_texture.Load(int3(pixel, 0)).rgb;
         float3 sample_weight = Ssr::PrimarySpecularSampleWeight(

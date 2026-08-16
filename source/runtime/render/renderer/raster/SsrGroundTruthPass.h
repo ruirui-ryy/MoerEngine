@@ -105,7 +105,9 @@ public:
                 || std::abs(
                     reference_sky_exposure_log10
                     - config.skybox_exposure_correct_factor_log10
-                ) > 1e-6f)
+                ) > 1e-6f
+                || reference_constant_incident_radiance_test
+                    != config.ssr_constant_incident_radiance_test)
         ) {
             Invalidate(config);
         }
@@ -131,6 +133,8 @@ public:
                 static_cast<uint>(std::max(config.ssr_gt_max_path_bounces, 1));
             reference_sky_exposure_enabled = config.skybox_exposure_correct_enabled;
             reference_sky_exposure_log10 = config.skybox_exposure_correct_factor_log10;
+            reference_constant_incident_radiance_test =
+                config.ssr_constant_incident_radiance_test;
             reference_view_valid = true;
         }
 
@@ -189,6 +193,8 @@ public:
         param.index_buf_hdl              = gpu_scene.index_buf.hdl;
         param.primitive_buf_hdl          = gpu_scene.primitive_buf.hdl;
         param.material_buf_hdl           = gpu_scene.material_buf.hdl;
+        param.constant_incident_radiance_test =
+            config.ssr_constant_incident_radiance_test ? 1u : 0u;
 
         const uint2 resolution = uint2(context.textures.ssr_ground_truth.GetSize());
         context.cmd_list
@@ -253,6 +259,7 @@ private:
     uint                   reference_max_path_bounces    = 1;
     bool                   reference_sky_exposure_enabled = false;
     float                  reference_sky_exposure_log10   = 0.0f;
+    bool                   reference_constant_incident_radiance_test = false;
     bool                   reference_view_valid = false;
 };
 

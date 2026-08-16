@@ -20,6 +20,26 @@ Use `--no-reinhard` only when inspecting raw HDR values:
 python tools/ssr_training/inspect_sample.py FRAME_DIRECTORY --no-reinhard
 ```
 
+To separate screen-space coverage loss from hit-radiance mismatch, inspect a
+frame or complete sequence with:
+
+```powershell
+python tools/ssr_training/diagnose_radiance_contract.py CAPTURE_DIRECTORY
+```
+
+`SSR hit rate inside mask` measures missing screen-space coverage, while the
+`Hit-conditioned` ratio compares SSR and GT only where SSR found a hit. For the
+engine's `Constant White Incident Radiance Test`, use GT `1 spp`; the diagnostic
+forces the same ideal-mirror direction in SSR and GT, and the script also prints
+`PRIMARY WEIGHT TEST: PASS/FAIL`.
+Constant-radiance diagnostic sequences are rejected by recurrent training.
+
+New production sequences also declare
+`raster_direct_lighting_contract = "gt_aligned_diffuse_specular"`. Sequence
+training rejects older captures made with the legacy reversed-F0/specular-only
+Raster BRDF, because their screen-color-at-hit radiance is a different input
+distribution.
+
 ## Dataset layout
 
 `load_training_sample()` returns channel-first float32 arrays:

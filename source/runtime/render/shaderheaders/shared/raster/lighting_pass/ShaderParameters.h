@@ -38,6 +38,10 @@ struct MaterialPassBindlessParam {
     uint   shadow_mask_handle;
 };
 
+#ifdef __cplusplus
+static_assert(sizeof(MaterialPassBindlessParam) == 60);
+#endif
+
 // UBO (ConstantBuffer)，需要遵循std140
 struct LightingData {
     float4x4 world2shadow_clip[4]; // 4层CSM

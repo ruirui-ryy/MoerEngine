@@ -176,6 +176,17 @@ public:
         TextureWithHandle   input_image,
         uint                stochastic_seed
     ) {
+        if (
+            radiance_test_state_valid
+            && constant_incident_radiance_test
+                != ui_config.ssr_constant_incident_radiance_test
+        ) {
+            InvalidateHistory();
+        }
+        constant_incident_radiance_test =
+            ui_config.ssr_constant_incident_radiance_test;
+        radiance_test_state_valid = true;
+
         UpdateDebugAccumulationState(ui_config, camera);
 
         SsrPipelineBindlessParam param{};
@@ -222,6 +233,8 @@ public:
             : 0u;
         param.ssr_hiz_max_mip                = static_cast<uint>(Max(ui_config.ssr_hiz_max_mip, 0));
         param.ssr_ground_normal_threshold    = Clamp(ui_config.ssr_ground_normal_threshold, 0.0f, 1.0f);
+        param.ssr_constant_incident_radiance_test =
+            ui_config.ssr_constant_incident_radiance_test ? 1u : 0u;
 
         context.cmd_list.Gfx(
             ssr_pipeline,
@@ -336,7 +349,9 @@ private:
                 || std::abs(
                     reuse_ground_roughness_override
                     - config.ssr_dataset_ground_roughness_override
-                ) > 1e-6f)
+                ) > 1e-6f
+                || reuse_constant_incident_radiance_test
+                    != config.ssr_constant_incident_radiance_test)
         ) {
             reuse_invalidated = true;
         }
@@ -372,6 +387,8 @@ private:
         reuse_trace_roughness_threshold = config.ssr_roughness_threshold;
         reuse_trace_metallic_threshold = config.ssr_metallic_threshold;
         reuse_ground_roughness_override = config.ssr_dataset_ground_roughness_override;
+        reuse_constant_incident_radiance_test =
+            config.ssr_constant_incident_radiance_test;
         reuse_settings_valid = true;
 
         TextureWithHandle previous_reuse = reuse_write_index == 0
@@ -486,7 +503,9 @@ private:
                 || std::abs(
                     debug_accumulation_ground_roughness_override
                     - config.ssr_dataset_ground_roughness_override
-                ) > 1e-6f)
+                ) > 1e-6f
+                || debug_accumulation_constant_incident_radiance_test
+                    != config.ssr_constant_incident_radiance_test)
         ) {
             debug_accumulation_invalidated = true;
         }
@@ -515,6 +534,8 @@ private:
         debug_accumulation_step_base            = config.ssr_step_base;
         debug_accumulation_ground_roughness_override =
             config.ssr_dataset_ground_roughness_override;
+        debug_accumulation_constant_incident_radiance_test =
+            config.ssr_constant_incident_radiance_test;
         debug_accumulation_reference_valid = true;
     }
 
@@ -646,6 +667,7 @@ private:
     float                           reuse_trace_roughness_threshold = 0.0f;
     float                           reuse_trace_metallic_threshold = 0.0f;
     float                           reuse_ground_roughness_override = -1.0f;
+    bool                            reuse_constant_incident_radiance_test = false;
     Matrix4x4f                      debug_accumulation_view = Matrix4x4f::Identity();
     Matrix4x4f                      debug_accumulation_projection = Matrix4x4f::Identity();
     int                             debug_accumulation_sample_count = 0;
@@ -659,8 +681,11 @@ private:
     float                           debug_accumulation_metallic_threshold = 0.0f;
     float                           debug_accumulation_step_base = 0.0f;
     float                           debug_accumulation_ground_roughness_override = -1.0f;
+    bool                            debug_accumulation_constant_incident_radiance_test = false;
     bool                            debug_accumulation_reference_valid = false;
     bool                            debug_accumulation_invalidated = false;
+    bool                            radiance_test_state_valid = false;
+    bool                            constant_incident_radiance_test = false;
 };
 
 } // namespace Moer::Render::Raster

@@ -259,9 +259,9 @@ struct BRDFContext {
                0.2586 * g * r * r;
     }
 
-    float3 _BRDF_MultiScatter() {
+    float3 _BRDF_MultiScatter(float3 F0) {
         float3 edgetint = float3(0.827, 0.792, 0.678);
-        float3 F_avg    = _AverageFresnel(albedo, edgetint);
+        float3 F_avg    = _AverageFresnel(F0, edgetint);
 
         float3 f_ms  = (1.0 - kulla_conty_E_o) * (1.0 - kulla_conty_E_i) / (PI * (1.0 - kulla_conty_E_avg));
         float3 f_add = F_avg * kulla_conty_E_avg / (1.0 - F_avg * (1.0 - kulla_conty_E_avg));
@@ -272,12 +272,25 @@ struct BRDFContext {
     // MARK: Evaluate
     float3 Evaluate() {
         float3 F0 = float3(0.04, 0.04, 0.04);
-        F0        = lerp(albedo, F0, metallic); // 在games202hw4代码框架里，这个地方写反了
+        F0        = lerp(F0, albedo, metallic);
+
+        float3 F = _F_SchlickApprox(F0);
+
+        // Burley diffuse, matching the direct-lighting reference used by the
+        // SSR ground-truth integrator. Metals have no diffuse albedo.
+        float diffuse_f = 2.0 * VoH * VoH * roughness * roughness - 0.5;
+        float diffuse_fv = diffuse_f * Math::pow5(1.0 - NoV) + 1.0;
+        float diffuse_fl = diffuse_f * Math::pow5(1.0 - NoL) + 1.0;
+        float diffuse_term = diffuse_fv * diffuse_fl / PI;
+        float3 diffuse_albedo = albedo * saturate(1.0 - metallic);
+        float3 brdf_diffuse = (1.0 - F) * diffuse_albedo * diffuse_term;
 
         float3 brdf_microfacet   = _BRDF_Microfacet(F0);
-        float3 brdf_multi_scatter = BRDF_multi_scatter ? _BRDF_MultiScatter() : float3(0.0, 0.0, 0.0);
+        float3 brdf_multi_scatter = BRDF_multi_scatter
+            ? _BRDF_MultiScatter(F0)
+            : float3(0.0, 0.0, 0.0);
 
-        float3 brdf = brdf_microfacet + brdf_multi_scatter;
+        float3 brdf = brdf_diffuse + brdf_microfacet + brdf_multi_scatter;
 
         float3 color = brdf * light_radiance * NoL;
 

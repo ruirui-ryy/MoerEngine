@@ -76,6 +76,7 @@ REPROJECTION_TENSORS = (
 )
 
 EXPECTED_SSR_RADIANCE_CONTRACT = "primary_indirect_specular_contribution"
+EXPECTED_RASTER_DIRECT_LIGHTING_CONTRACT = "gt_aligned_diffuse_specular"
 
 
 @dataclass(frozen=True)
@@ -597,6 +598,19 @@ def _load_sequence_frame_directories(sequence_directory: Path) -> tuple[Path, ..
             f"recurrent training requires {EXPECTED_SSR_RADIANCE_CONTRACT!r}. "
             "Re-export this sequence with the current renderer and do not mix "
             "legacy hit-radiance captures with contribution-space targets."
+        )
+    direct_lighting_contract = manifest.get("raster_direct_lighting_contract")
+    if direct_lighting_contract != EXPECTED_RASTER_DIRECT_LIGHTING_CONTRACT:
+        raise ValueError(
+            f"Sequence {manifest_path} uses Raster direct-lighting contract "
+            f"{direct_lighting_contract or 'legacy_specular_only'!r}; recurrent "
+            f"training requires {EXPECTED_RASTER_DIRECT_LIGHTING_CONTRACT!r}. "
+            "Re-export after the Raster BRDF fix and do not mix legacy inputs."
+        )
+    if manifest.get("diagnostic_constant_incident_radiance", False):
+        raise ValueError(
+            f"{manifest_path} is an SSR radiance diagnostic capture, "
+            "not a training sequence. Disable the diagnostic and re-export it."
         )
     frame_entries = manifest.get("frames")
     if not isinstance(frame_entries, list) or not frame_entries:

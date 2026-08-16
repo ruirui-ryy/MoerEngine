@@ -289,6 +289,7 @@ struct RasterConfig {
     uint32_t      ssr_debug_accumulated_frames       = 0;
     float         ssr_display_intensity              = 1.0f;
     ESsrDebugView ssr_debug_view                     = ESsrDebugView::NONE;
+    bool          ssr_constant_incident_radiance_test = false;
     bool          ssr_export_requested               = false;
     bool          ssr_gt_generation_requested        = false;
     bool          ssr_gt_cancel_requested            = false;
