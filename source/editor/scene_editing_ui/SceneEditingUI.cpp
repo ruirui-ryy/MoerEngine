@@ -65,13 +65,43 @@ void SceneEditingUI::ShowLightingSection(Scene& scene) {
         return;
     }
 
-    float3 main_directional_light_direction = float3(0.f, 0.f, -1.f);
-    if (SceneEditing::TryGetMainDirectionalLightDirection(scene, main_directional_light_direction)) {
-        if (ImGui::SliderFloat3(
-                "MainDirectionalLight Direction", (float*)&main_directional_light_direction, -1.0f, 1.0f
-            )) {
-            SceneEditing::SetMainDirectionalLightDirection(scene, main_directional_light_direction);
+    float3 main_directional_light_yaw_pitch_roll = float3(0.f, 0.f, 0.f);
+    if (SceneEditing::TryGetMainDirectionalLightYawPitchRollDegrees(
+            scene,
+            main_directional_light_yaw_pitch_roll
+        )) {
+        bool rotation_changed = false;
+        rotation_changed |= ImGui::SliderFloat(
+            "Sun Yaw",
+            &main_directional_light_yaw_pitch_roll.x,
+            -180.0f,
+            180.0f,
+            "%.1f deg"
+        );
+        rotation_changed |= ImGui::SliderFloat(
+            "Sun Pitch",
+            &main_directional_light_yaw_pitch_roll.y,
+            -89.9f,
+            89.9f,
+            "%.1f deg"
+        );
+        rotation_changed |= ImGui::SliderFloat(
+            "Sun Roll",
+            &main_directional_light_yaw_pitch_roll.z,
+            -180.0f,
+            180.0f,
+            "%.1f deg"
+        );
+        if (rotation_changed) {
+            SceneEditing::SetMainDirectionalLightYawPitchRollDegrees(
+                scene,
+                main_directional_light_yaw_pitch_roll
+            );
         }
+        ImGui::TextDisabled(
+            "Yaw rotates around Y; Pitch rotates around X. Roll is stored but does not change a "
+            "directional light's illumination."
+        );
     } else {
         ImGui::TextDisabled("MainDirectionalLight not found.");
     }
