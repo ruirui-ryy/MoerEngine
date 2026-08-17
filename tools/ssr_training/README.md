@@ -76,6 +76,12 @@ TLAS instance transform that discarded node translation, so both frame and
 sequence training loaders reject them. Re-export production training data after
 the transform fix; do not mix old GT targets with corrected captures.
 
+GT material sampling is additionally versioned as
+`ground_truth_material_contract = "raster_aligned_bc5_orm_v1"`. This contract
+reconstructs positive-Z BC5 normals, uses the same tangent basis as Raster, and
+applies the same texture-packing and material factors to metal/rough inputs.
+Training loaders reject captures made with the legacy RT-only decoding.
+
 ## Dataset layout
 
 `load_training_sample()` returns channel-first float32 arrays:
@@ -123,8 +129,9 @@ of the raw stochastic SSR contribution, including zero contribution on ray
 misses. It is intended to verify Monte Carlo convergence before training. Camera,
 scene, resolution, or relevant SSR parameter changes reset the average. Temporal
 AA and sequence capture suspend it. The target-frame limit only stops further
-updates; this diagnostic texture and its frame counter are not exported and do
-not replace either recurrent history tensor.
+updates. It does not replace either recurrent history tensor. Normal production
+exports omit it; radiance-decomposition exports include the FP32 running mean
+when accumulation is enabled, solely for expected-value comparison.
 
 The realtime path can additionally use `Hi-Z Ray Traversal`, `Spatial Ray
 Reuse`, and `Temporal Ray Reuse`. Hi-Z builds a separate nearest-depth pyramid

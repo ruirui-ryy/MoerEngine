@@ -237,7 +237,8 @@ GeometryRecord GetGeometryRecordFrom(
 float3 ApplyNormal(float3 _normal, float3 _geom_normal, float3 _tangent) {
     float3 T = normalize(_tangent);
     float3 N = normalize(_geom_normal);
-    float3 B = cross(T, N);
+    // Match the Raster GBuffer tangent basis in Material.hlsli.
+    float3 B = cross(N, T);
     return normalize(_normal.x * T + _normal.y * B + _normal.z * N);
 }
 
@@ -254,7 +255,8 @@ MaterialSample SampleGeometryMaterial(
     float4 base_color         = 1.f;
     float4 emissive           = float4(mat.emissive_factor, 1.f);
     float4 normal             = float4(_geo_record.normal, 0.f);
-    float4 metallic_roughness = float4(0.f, mat.roughness_factor, mat.metallic_factor, 0.f);
+    float roughness           = mat.roughness_factor;
+    float metalness           = mat.metallic_factor;
     float4 transmission       = 0.f;
 
     // Albedo / BaseColor 纹理
@@ -282,24 +284,31 @@ MaterialSample SampleGeometryMaterial(
     // Normal 纹理
     if (_attribs & EMA_Normal && IsValidBindlessHandle(mat.normal_map_hdl)) {
         TextureHandle normal_tex = TextureHandle(mat.normal_map_hdl);
-        if (_mip >= 0.f) {
-            normal = normal_tex.SampleLevel<float4>(_geo_record.texcoord, _mip);
-        } else {
-            normal = normal_tex.SampleGrad<float4>(_geo_record.texcoord, _grad_x, _grad_y);
-        }
-        normal.xyz = 2.f * normal.xyz - 1.f;
-        normal.xyz = normalize(normal.xyz);
+        // Normal maps used by Bistro/Emerald Square are BC5 and only contain
+        // tangent-space X/Y. Reconstruct the positive Z hemisphere exactly as
+        // the Raster GBuffer path does; decoding a missing B channel as RGB
+        // produces Z=-1 and reverses secondary-hit shading normals.
+        float2 normal_xy = _mip >= 0.f
+            ? normal_tex.SampleLevel<float2>(_geo_record.texcoord, _mip)
+            : normal_tex.SampleGrad<float2>(_geo_record.texcoord, _grad_x, _grad_y);
+        normal_xy = normal_xy * 2.f - 1.f;
+        float normal_z = sqrt(saturate(1.f - dot(normal_xy, normal_xy)));
+        normal.xyz = normalize(float3(normal_xy, normal_z));
         normal.xyz = ApplyNormal(normal.xyz, _geo_record.normal, _geo_record.tangent);
     }
 
     // MetallicRoughness 纹理
     if (_attribs & EMA_MetalRough && IsValidBindlessHandle(mat.metallic_roughness_map_hdl)) {
         TextureHandle metal_rough_tex = TextureHandle(mat.metallic_roughness_map_hdl);
-        if (_mip >= 0.f) {
-            metallic_roughness = metal_rough_tex.SampleLevel<float4>(_geo_record.texcoord, _mip);
+        float3 packed_material = _mip >= 0.f
+            ? metal_rough_tex.SampleLevel<float3>(_geo_record.texcoord, _mip)
+            : metal_rough_tex.SampleGrad<float3>(_geo_record.texcoord, _grad_x, _grad_y);
+        if (mat.texture_packing == Moer::EMaterialTexturePacking::OCCLUSION_ROUGH_METAL_RGB) {
+            roughness = packed_material.g * mat.roughness_factor;
+            metalness = packed_material.b * mat.metallic_factor;
         } else {
-            metallic_roughness = metal_rough_tex.SampleGrad<float4>(_geo_record.texcoord, _grad_x, _grad_y);
-            metallic_roughness.xyz = pow(metallic_roughness.xyz, 2.2);
+            metalness = packed_material.r * mat.metallic_factor;
+            roughness = packed_material.g * mat.roughness_factor;
         }
     }
 
@@ -313,8 +322,8 @@ MaterialSample SampleGeometryMaterial(
     // albedo_factor.xyz 对应旧架构的 base_color_factor.xyz
     result.base_color = base_color.xyz * mat.albedo_factor.xyz;
 
-    result.roughness = metallic_roughness.g;
-    result.metalness = metallic_roughness.b;
+    result.roughness = roughness;
+    result.metalness = metalness;
 
     result.emissive = emissive.xyz;
 

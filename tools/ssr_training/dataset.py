@@ -78,6 +78,7 @@ REPROJECTION_TENSORS = (
 EXPECTED_SSR_RADIANCE_CONTRACT = "primary_indirect_specular_contribution"
 EXPECTED_RASTER_DIRECT_LIGHTING_CONTRACT = "gt_aligned_diffuse_specular"
 EXPECTED_GT_INSTANCE_TRANSFORM_CONTRACT = "vulkan_row_major_object_to_world_v1"
+EXPECTED_GT_MATERIAL_CONTRACT = "raster_aligned_bc5_orm_v1"
 
 
 @dataclass(frozen=True)
@@ -430,6 +431,14 @@ def load_training_sample(
             f"requires {EXPECTED_GT_INSTANCE_TRANSFORM_CONTRACT!r}. Re-export after "
             "the Vulkan TLAS object-to-world transform fix."
         )
+    material_contract = metadata.get("ground_truth_material_contract")
+    if material_contract != EXPECTED_GT_MATERIAL_CONTRACT:
+        raise ValueError(
+            f"{frame_path / 'metadata.json'} uses GT material contract "
+            f"{material_contract or 'legacy_rt_material_sampling'!r}; training "
+            f"requires {EXPECTED_GT_MATERIAL_CONTRACT!r}. Re-export after the "
+            "Raster-aligned RT normal and metal/rough sampling fix."
+        )
     if metadata.get("diagnostic_constant_incident_radiance", False):
         raise ValueError(
             f"{frame_path / 'metadata.json'} is a constant-radiance diagnostic "
@@ -634,6 +643,14 @@ def _load_sequence_frame_directories(sequence_directory: Path) -> tuple[Path, ..
             f"{transform_contract or 'legacy_transposed_tlas_instances'!r}; recurrent "
             f"training requires {EXPECTED_GT_INSTANCE_TRANSFORM_CONTRACT!r}. "
             "Re-export after the Vulkan TLAS object-to-world transform fix."
+        )
+    material_contract = manifest.get("ground_truth_material_contract")
+    if material_contract != EXPECTED_GT_MATERIAL_CONTRACT:
+        raise ValueError(
+            f"Sequence {manifest_path} uses GT material contract "
+            f"{material_contract or 'legacy_rt_material_sampling'!r}; recurrent "
+            f"training requires {EXPECTED_GT_MATERIAL_CONTRACT!r}. Re-export after "
+            "the Raster-aligned RT normal and metal/rough sampling fix."
         )
     if manifest.get("diagnostic_constant_incident_radiance", False):
         raise ValueError(

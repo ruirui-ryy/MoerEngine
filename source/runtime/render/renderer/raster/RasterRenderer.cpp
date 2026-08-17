@@ -620,6 +620,8 @@ void ScheduleSsrDatasetWrite(RasterContext& context, const SharedPtr<SsrDatasetR
                      << "  \"ground_truth_generator\": \"multi_bounce_nee_path_traced_specular_reference\",\n"
                      << "  \"ground_truth_instance_transform_contract\": "
                         "\"vulkan_row_major_object_to_world_v1\",\n"
+                     << "  \"ground_truth_material_contract\": "
+                        "\"raster_aligned_bc5_orm_v1\",\n"
                      << "  \"ground_truth_spp\": " << readback->ground_truth_spp << ",\n"
                      << "  \"ground_truth_max_path_bounces\": "
                      << readback->ground_truth_max_path_bounces << ",\n"
@@ -779,6 +781,8 @@ void ScheduleSsrSequenceManifestWrite(
                         "\"gt_aligned_diffuse_specular\",\n"
                      << "  \"ground_truth_instance_transform_contract\": "
                         "\"vulkan_row_major_object_to_world_v1\",\n"
+                     << "  \"ground_truth_material_contract\": "
+                        "\"raster_aligned_bc5_orm_v1\",\n"
                      << "  \"ssr_traversal\": \""
                      << (hiz_traversal_enabled
                              ? "reverse_z_hiz_nearest_with_linear_fallback"
