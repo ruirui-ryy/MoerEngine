@@ -80,6 +80,7 @@ uint32 MakeSsrStochasticSeed(uint32 base_seed, uint64 frame_identity) {
 struct SsrExportTensor {
     std::string name;
     std::string channels_json;
+    std::string dtype = "float16";
     Array<byte> data;
 };
 
@@ -125,6 +126,15 @@ struct SsrDatasetReadback {
     bool                    stochastic_glossy_enabled = false;
     bool                    hiz_traversal_enabled     = false;
     bool                    constant_incident_radiance_test = false;
+    bool                    radiance_decomposition_test     = false;
+    uint                    ao_mode                          = 0;
+    float                   rtao_intensity                   = 0.0f;
+    bool                    extra_ambient_enabled            = false;
+    float                   extra_ambient_intensity          = 0.0f;
+    uint                    shadow_map_mode                  = 0;
+    bool                    pcss_enabled                     = false;
+    bool                    debug_accumulation_enabled       = false;
+    uint                    debug_accumulated_frames         = 0;
     uint32                  stochastic_seed           = 0;
     SsrCameraPose           camera_pose{};
     SsrDatasetRandomization randomization{};
@@ -339,11 +349,13 @@ void EnqueueSsrTextureReadback(
     const SharedPtr<SsrDatasetReadback>& readback,
     std::string                          name,
     std::string                          channels_json,
-    const TextureWithHandle&             texture
+    const TextureWithHandle&             texture,
+    std::string                          dtype = "float16"
 ) {
     SsrExportTensor& tensor = readback->tensors.emplace_back();
     tensor.name             = std::move(name);
     tensor.channels_json    = std::move(channels_json);
+    tensor.dtype            = std::move(dtype);
     tensor.data.resize(texture.tex->GetMipByteSize(0));
     context.cmd_list.CopyFrom(
         texture.tex->GetView(),
@@ -411,6 +423,84 @@ void EnqueueSsrGroundTruthReadback(RasterContext& context, const SharedPtr<SsrDa
         "ssr_ground_truth",
         R"(["indirect_specular_r","indirect_specular_g","indirect_specular_b","reflection_mask"])",
         context.textures.ssr_ground_truth
+    );
+}
+
+void EnqueueSsrRadianceDecompositionInputReadbacks(
+    RasterContext& context,
+    const SharedPtr<SsrDatasetReadback>& readback
+) {
+    if (!readback->radiance_decomposition_test) {
+        return;
+    }
+    EnqueueSsrTextureReadback(
+        context,
+        readback,
+        "ssr_incident_radiance",
+        R"(["incident_r","incident_g","incident_b","hit_mask"])",
+        context.textures.ssr_diagnostic_incident
+    );
+    EnqueueSsrTextureReadback(
+        context,
+        readback,
+        "ssr_primary_sample_weight",
+        R"(["weight_r","weight_g","weight_b","valid"])",
+        context.textures.ssr_diagnostic_primary_weight
+    );
+    EnqueueSsrTextureReadback(
+        context,
+        readback,
+        "ssr_hit_direct_diagnostic",
+        R"(["camera_view_unshadowed_direct_luminance","ray_view_unshadowed_direct_luminance","ray_view_rt_visible_direct_luminance","valid"])",
+        context.textures.ssr_diagnostic_hit_direct
+    );
+    EnqueueSsrTextureReadback(
+        context,
+        readback,
+        "ssr_primary_rt_diagnostic",
+        R"(["rt_hit_mask","rt_to_ssr_hit_distance_ratio","screen_hit_relative_perpendicular_error","screen_hit_forward"])",
+        context.textures.ssr_diagnostic_primary_rt
+    );
+    EnqueueSsrTextureReadback(
+        context,
+        readback,
+        "raster_lighting_shadowed_pre_ao",
+        R"(["radiance_r","radiance_g","radiance_b","alpha"])",
+        context.textures.lighting_output
+    );
+    EnqueueSsrTextureReadback(
+        context,
+        readback,
+        "raster_lighting_unshadowed_pre_ao",
+        R"(["radiance_r","radiance_g","radiance_b","alpha"])",
+        context.textures.ssr_raster_unshadowed
+    );
+    if (readback->debug_accumulation_enabled && readback->debug_accumulated_frames > 0) {
+        EnqueueSsrTextureReadback(
+            context,
+            readback,
+            "ssr_long_term_accumulation",
+            R"(["mean_r","mean_g","mean_b","mean_hit_probability"])",
+            context.textures.ssr_debug_accumulation,
+            "float32"
+        );
+    }
+}
+
+void EnqueueSsrRadianceDecompositionGroundTruthReadback(
+    RasterContext& context,
+    const SharedPtr<SsrDatasetReadback>& readback
+) {
+    if (!readback->radiance_decomposition_test) {
+        return;
+    }
+    EnqueueSsrTextureReadback(
+        context,
+        readback,
+        "gt_environment_accumulation",
+        R"(["weighted_sum_r","weighted_sum_g","weighted_sum_b","environment_path_count"])",
+        context.textures.ssr_gt_environment_accumulation,
+        "float32"
     );
 }
 
@@ -491,6 +581,29 @@ void ScheduleSsrDatasetWrite(RasterContext& context, const SharedPtr<SsrDatasetR
                      << "\",\n"
                      << "  \"diagnostic_constant_incident_radiance\": "
                      << (readback->constant_incident_radiance_test ? "true" : "false") << ",\n"
+                     << "  \"diagnostic_radiance_decomposition\": "
+                     << (readback->radiance_decomposition_test ? "true" : "false") << ",\n"
+                     << "  \"radiance_decomposition_contract\": \""
+                     << (readback->radiance_decomposition_test
+                             ? "ssr_radiance_decomposition_v4"
+                             : "none")
+                     << "\",\n"
+                     << "  \"radiance_decomposition_state\": {\n"
+                     << "    \"screen_color_stage\": \"post_ao_post_optional_bilateral_linear_hdr\",\n"
+                     << "    \"ao_mode\": " << readback->ao_mode << ",\n"
+                     << "    \"rtao_intensity\": " << readback->rtao_intensity << ",\n"
+                     << "    \"extra_ambient_enabled\": "
+                     << (readback->extra_ambient_enabled ? "true" : "false") << ",\n"
+                     << "    \"extra_ambient_intensity\": "
+                     << readback->extra_ambient_intensity << ",\n"
+                     << "    \"shadow_map_mode\": " << readback->shadow_map_mode << ",\n"
+                     << "    \"pcss_enabled\": "
+                     << (readback->pcss_enabled ? "true" : "false") << ",\n"
+                     << "    \"debug_accumulation_enabled\": "
+                     << (readback->debug_accumulation_enabled ? "true" : "false") << ",\n"
+                     << "    \"debug_accumulated_frames\": "
+                     << readback->debug_accumulated_frames << "\n"
+                     << "  },\n"
                      << "  \"raster_direct_lighting_contract\": "
                         "\"gt_aligned_diffuse_specular\",\n"
                      << "  \"ssr_traversal\": \""
@@ -505,6 +618,8 @@ void ScheduleSsrDatasetWrite(RasterContext& context, const SharedPtr<SsrDatasetR
                      << "  \"history_source\": \"previous_primary_indirect_specular_contribution\",\n"
                      << "  \"ground_truth_included\": true,\n"
                      << "  \"ground_truth_generator\": \"multi_bounce_nee_path_traced_specular_reference\",\n"
+                     << "  \"ground_truth_instance_transform_contract\": "
+                        "\"vulkan_row_major_object_to_world_v1\",\n"
                      << "  \"ground_truth_spp\": " << readback->ground_truth_spp << ",\n"
                      << "  \"ground_truth_max_path_bounces\": "
                      << readback->ground_truth_max_path_bounces << ",\n"
@@ -519,7 +634,8 @@ void ScheduleSsrDatasetWrite(RasterContext& context, const SharedPtr<SsrDatasetR
             for (size_t i = 0; i < readback->tensors.size(); i++) {
                 const SsrExportTensor& tensor = readback->tensors[i];
                 metadata << "    {\"name\":\"" << tensor.name << "\",\"file\":\"" << tensor.name
-                         << ".bin\",\"channels\":" << tensor.channels_json << "}";
+                         << ".bin\",\"channels\":" << tensor.channels_json
+                         << ",\"dtype\":\"" << tensor.dtype << "\"}";
                 metadata << (i + 1 < readback->tensors.size() ? ",\n" : "\n");
             }
             metadata << "  ]\n}\n";
@@ -552,13 +668,25 @@ void QueueSsrDatasetExport(
     readback->hiz_traversal_enabled     = config.ssr_is_hiz_enabled;
     readback->constant_incident_radiance_test =
         config.ssr_constant_incident_radiance_test;
+    readback->radiance_decomposition_test =
+        config.ssr_radiance_decomposition_test;
+    readback->ao_mode = static_cast<uint>(config.ao_mode);
+    readback->rtao_intensity = config.rtao_intensity;
+    readback->extra_ambient_enabled = config.shading_enable_extra_ambient;
+    readback->extra_ambient_intensity = config.shading_extra_ambient_intensity;
+    readback->shadow_map_mode = static_cast<uint>(config.shadow_map_mode);
+    readback->pcss_enabled = config.shadow_pcss_enabled;
+    readback->debug_accumulation_enabled = config.ssr_is_debug_accumulation_enabled;
+    readback->debug_accumulated_frames = config.ssr_debug_accumulated_frames;
     readback->stochastic_seed           = stochastic_seed;
     readback->output_directory = ConfigManager::GetInstance().GetWorkspacePath() / "saved" / "ssr_dataset" /
                                  std::format("frame_{:06}", frame_index);
-    readback->tensors.reserve(8);
+    readback->tensors.reserve(readback->radiance_decomposition_test ? 16 : 8);
 
     EnqueueSsrInputReadbacks(context, readback);
+    EnqueueSsrRadianceDecompositionInputReadbacks(context, readback);
     EnqueueSsrGroundTruthReadback(context, readback);
+    EnqueueSsrRadianceDecompositionGroundTruthReadback(context, readback);
     ScheduleSsrDatasetWrite(context, readback);
 }
 
@@ -572,6 +700,7 @@ void ScheduleSsrSequenceManifestWrite(
     bool                    stochastic_glossy_enabled,
     bool                    hiz_traversal_enabled,
     bool                    constant_incident_radiance_test,
+    bool                    radiance_decomposition_test,
     uint32                  stochastic_seed_base,
     SsrDatasetRandomization randomization
 ) {
@@ -583,6 +712,7 @@ void ScheduleSsrSequenceManifestWrite(
                                   stochastic_glossy_enabled,
                                   hiz_traversal_enabled,
                                   constant_incident_radiance_test,
+                                  radiance_decomposition_test,
                                   stochastic_seed_base,
                                   randomization = std::move(randomization)]() {
         LambdaTask::Create([
@@ -594,6 +724,7 @@ void ScheduleSsrSequenceManifestWrite(
             stochastic_glossy_enabled,
             hiz_traversal_enabled,
             constant_incident_radiance_test,
+            radiance_decomposition_test,
             stochastic_seed_base,
             randomization
         ]() {
@@ -637,8 +768,17 @@ void ScheduleSsrSequenceManifestWrite(
                      << "\",\n"
                      << "  \"diagnostic_constant_incident_radiance\": "
                      << (constant_incident_radiance_test ? "true" : "false") << ",\n"
+                     << "  \"diagnostic_radiance_decomposition\": "
+                     << (radiance_decomposition_test ? "true" : "false") << ",\n"
+                     << "  \"radiance_decomposition_contract\": \""
+                     << (radiance_decomposition_test
+                             ? "ssr_radiance_decomposition_v4"
+                             : "none")
+                     << "\",\n"
                      << "  \"raster_direct_lighting_contract\": "
                         "\"gt_aligned_diffuse_specular\",\n"
+                     << "  \"ground_truth_instance_transform_contract\": "
+                        "\"vulkan_row_major_object_to_world_v1\",\n"
                      << "  \"ssr_traversal\": \""
                      << (hiz_traversal_enabled
                              ? "reverse_z_hiz_nearest_with_linear_fallback"
@@ -1310,13 +1450,24 @@ bool RasterRenderer::RunSingle(const SharedPtr<EditorConfig> editor_config, cons
             readback->hiz_traversal_enabled     = raster_config.ssr_is_hiz_enabled;
             readback->constant_incident_radiance_test =
                 raster_config.ssr_constant_incident_radiance_test;
+            readback->radiance_decomposition_test =
+                raster_config.ssr_radiance_decomposition_test;
+            readback->ao_mode = static_cast<uint>(raster_config.ao_mode);
+            readback->rtao_intensity = raster_config.rtao_intensity;
+            readback->extra_ambient_enabled = raster_config.shading_enable_extra_ambient;
+            readback->extra_ambient_intensity = raster_config.shading_extra_ambient_intensity;
+            readback->shadow_map_mode = static_cast<uint>(raster_config.shadow_map_mode);
+            readback->pcss_enabled = raster_config.shadow_pcss_enabled;
+            readback->debug_accumulation_enabled = raster_config.ssr_is_debug_accumulation_enabled;
+            readback->debug_accumulated_frames = raster_config.ssr_debug_accumulated_frames;
             readback->stochastic_seed           = stochastic_seed;
             readback->camera_pose          = sequence_capture.poses[sequence_capture.capture_index];
             readback->randomization        = sequence_capture.active_randomization;
             readback->output_directory     = sequence_capture.output_directory /
                                              std::format("frame_{:04}", sequence_capture.capture_index);
-            readback->tensors.reserve(8);
+            readback->tensors.reserve(readback->radiance_decomposition_test ? 16 : 8);
             EnqueueSsrInputReadbacks(raster_context, readback);
+            EnqueueSsrRadianceDecompositionInputReadbacks(raster_context, readback);
             // The SSR inputs and reprojection maps are copied now, while GT may take many later
             // render frames. Retain their destination storage until this submit
             // completes even if the user cancels the sequence in the meantime.
@@ -1334,6 +1485,7 @@ bool RasterRenderer::RunSingle(const SharedPtr<EditorConfig> editor_config, cons
             readback->ground_truth_max_path_bounces =
                 static_cast<uint>(std::max(raster_config.ssr_gt_max_path_bounces, 1));
             EnqueueSsrGroundTruthReadback(raster_context, readback);
+            EnqueueSsrRadianceDecompositionGroundTruthReadback(raster_context, readback);
             ScheduleSsrDatasetWrite(raster_context, readback);
 
             LOG_INFO(
@@ -1357,6 +1509,7 @@ bool RasterRenderer::RunSingle(const SharedPtr<EditorConfig> editor_config, cons
                     raster_config.ssr_is_stochastic_glossy_enabled,
                     raster_config.ssr_is_hiz_enabled,
                     raster_config.ssr_constant_incident_radiance_test,
+                    raster_config.ssr_radiance_decomposition_test,
                     static_cast<uint32>(raster_config.ssr_stochastic_seed),
                     sequence_capture.active_randomization
                 );

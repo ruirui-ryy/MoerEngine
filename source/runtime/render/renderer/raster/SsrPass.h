@@ -41,6 +41,29 @@ public:
     DEFINE_SHADER_ARGS(current_radiance_texture, rw_accumulation_texture, param);
 };
 
+class SsrRadianceDiagnosticPipeline : public ComputePipeline {
+public:
+    DEFINE_COMPUTE_PIPELINE_CLASS(SsrRadianceDiagnosticPipeline);
+    DEFINE_SHADER_BUFFER(lighting_data);
+    DEFINE_SHADER_TEX(rw_incident_radiance);
+    DEFINE_SHADER_TEX(rw_primary_weight);
+    DEFINE_SHADER_TEX(rw_hit_direct);
+    DEFINE_SHADER_TEX(rw_primary_rt);
+    DEFINE_SHADER_TLAS(tlas);
+    DEFINE_SHADER_BINDLESS_ARRAY(bdls);
+    DEFINE_SHADER_CONSTANT_STRUCT(SsrRadianceDiagnosticParam, param);
+    DEFINE_SHADER_ARGS(
+        lighting_data,
+        rw_incident_radiance,
+        rw_primary_weight,
+        rw_hit_direct,
+        rw_primary_rt,
+        tlas,
+        bdls,
+        param
+    );
+};
+
 class SsrRayReusePipeline : public ComputePipeline {
 public:
     DEFINE_COMPUTE_PIPELINE_CLASS(SsrRayReusePipeline);
@@ -106,6 +129,10 @@ public:
         ssr_debug_accumulation_pipeline =
             context.manager.Compute<SsrDebugAccumulationPipeline>(
                 "pipelines/postprocess/lighting_effects/SsrDebugAccumulation.hlsl"
+            );
+        ssr_radiance_diagnostic_pipeline =
+            context.manager.Compute<SsrRadianceDiagnosticPipeline>(
+                "pipelines/postprocess/lighting_effects/SsrRadianceDiagnostic.hlsl"
             );
         ssr_ray_reuse_pipeline = context.manager.Compute<SsrRayReusePipeline>(
             "pipelines/postprocess/lighting_effects/SsrRayReuse.hlsl"
@@ -255,6 +282,7 @@ public:
                 ColorAttachment(context.textures.ssr_lobe.tex)
             );
 
+        ProcessRadianceDiagnostic(context, ui_config, camera, input_image, stochastic_seed);
         ProcessDebugAccumulation(context, ui_config);
         TextureWithHandle reused_radiance = ProcessRayReuse(context, ui_config, camera);
         ProcessTemporalReprojection(context, ui_config, camera);
@@ -310,6 +338,59 @@ public:
     }
 
 private:
+    void ProcessRadianceDiagnostic(
+        RasterContext& context,
+        const RasterConfig& config,
+        const Camera& camera,
+        TextureWithHandle input_image,
+        uint stochastic_seed
+    ) {
+        if (!config.ssr_radiance_decomposition_test) {
+            return;
+        }
+        RaytracingSceneRef rt_scene = context.rt_scene();
+        if (!rt_scene.IsValid() || !rt_scene->GetTlas().IsValid()) {
+            return;
+        }
+
+        SsrRadianceDiagnosticParam param{};
+        param.clip2world = Transpose(camera.GetViewProjectionMatrixInv());
+        param.camera_position = camera.GetPosition();
+        param.stochastic_seed = config.ssr_is_stochastic_glossy_enabled ? stochastic_seed : 0u;
+        param.color_tex = input_image.hdl;
+        param.base_color_tex = context.textures.base_color.hdl;
+        param.normal_tex = context.textures.normal.hdl;
+        param.depth_tex = context.textures.depth_linear_sampler.hdl;
+        param.metal_rough_tex = context.textures.metal_rough_ao.hdl;
+        param.hit_data_tex = context.textures.ssr_hit_data.hdl;
+        param.radiance_tex = context.textures.ssr_radiance.hdl;
+        param.light_buf_hdl = context.scene.GetGpuSceneRes().light_buf.hdl;
+        param.force_ground_enable_ssr = config.ssr_is_force_ground_enable_ssr ? 1u : 0u;
+        param.ground_normal_threshold = Clamp(config.ssr_ground_normal_threshold, 0.0f, 1.0f);
+        param.ground_roughness_override = config.ssr_dataset_ground_roughness_override;
+
+        context.cmd_list
+            .Compute(
+                ssr_radiance_diagnostic_pipeline,
+                context.lighting_data_buffer.buf,
+                context.textures.ssr_diagnostic_incident.tex,
+                context.textures.ssr_diagnostic_primary_weight.tex,
+                context.textures.ssr_diagnostic_hit_direct.tex,
+                context.textures.ssr_diagnostic_primary_rt.tex,
+                rt_scene->GetTlas(),
+                context.bdls,
+                param
+            )
+            .Dispatch(
+                uint3(
+                    (context.textures.ssr_radiance.GetSize().x + 7u) / 8u,
+                    (context.textures.ssr_radiance.GetSize().y + 7u) / 8u,
+                    1u
+                ),
+                "SSR Radiance Decomposition"
+            );
+    }
+
     TextureWithHandle ProcessRayReuse(
         RasterContext& context,
         RasterConfig&  config,
@@ -634,6 +715,7 @@ private:
 
     SsrPipeline                      ssr_pipeline;
     SsrDebugAccumulationPipeline     ssr_debug_accumulation_pipeline;
+    SsrRadianceDiagnosticPipeline    ssr_radiance_diagnostic_pipeline;
     SsrRayReusePipeline              ssr_ray_reuse_pipeline;
     SsrReuseCompositePipeline        ssr_reuse_composite_pipeline;
     SsrTemporalReprojectionPipeline  ssr_temporal_pipeline;

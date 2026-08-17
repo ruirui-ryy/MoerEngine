@@ -131,7 +131,9 @@ float4 main(float2 in_uv : TEXCOORD0) : SV_TARGET {
     );
 
     // - Shadow
-    float shadow = TextureHandle(param.shadow_mask_handle).Sample2D<float>(in_uv);
+    float shadow = param.disable_directional_shadow != 0
+        ? 1.0
+        : TextureHandle(param.shadow_mask_handle).Sample2D<float>(in_uv);
 
     // MARK: Shading
     LightContext light_ctx;

@@ -277,7 +277,7 @@ struct RasterConfig {
     uint32_t      ssr_reuse_history_frames           = 0;
     int           ssr_stochastic_seed                = 1337;
     bool          ssr_is_force_ground_enable_ssr     = true;
-    float         ssr_ground_normal_threshold        = 0.9f;
+    float         ssr_ground_normal_threshold        = 0.99f;
     float         ssr_roughness_threshold            = 0.5;
     float         ssr_metallic_threshold             = 0.5;
     float         ssr_step_base                      = 0.025;
@@ -290,6 +290,7 @@ struct RasterConfig {
     float         ssr_display_intensity              = 1.0f;
     ESsrDebugView ssr_debug_view                     = ESsrDebugView::NONE;
     bool          ssr_constant_incident_radiance_test = false;
+    bool          ssr_radiance_decomposition_test     = false;
     bool          ssr_export_requested               = false;
     bool          ssr_gt_generation_requested        = false;
     bool          ssr_gt_cancel_requested            = false;
@@ -297,7 +298,7 @@ struct RasterConfig {
     bool          ssr_gt_is_ready                    = false;
     int           ssr_gt_target_spp                  = 2048;
     int           ssr_gt_samples_per_frame           = 1;
-    int           ssr_gt_max_path_bounces            = 4;
+    int           ssr_gt_max_path_bounces            = 1;
     uint32_t      ssr_gt_accumulated_spp             = 0;
     float         ssr_gt_preview_exposure            = 32.0f;
     bool          ssr_sequence_record_requested      = false;

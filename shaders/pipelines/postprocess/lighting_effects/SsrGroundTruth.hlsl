@@ -24,6 +24,7 @@ BINDLESS_BINDINGS(3, 2, 4, 5)
 [[vk::binding(8, 0)]] RWTexture2D<float4> rw_ground_truth;
 [[vk::binding(9, 0)]] RWTexture2D<float4> rw_ground_truth_preview;
 [[vk::binding(10, 0)]] RaytracingAccelerationStructure tlas;
+[[vk::binding(11, 0)]] RWTexture2D<float4> rw_environment_accumulation;
 [[vk::push_constant]] ConstantBuffer<Moer::SsrGroundTruthParam> param;
 
 uint Hash(uint value) {
@@ -281,6 +282,12 @@ float3 EvaluatePathDirectLighting(PathSurface surface) {
     return max(radiance, 0.0);
 }
 
+void ClearEnvironmentDiagnostic(uint2 pixel) {
+    if (param.radiance_decomposition_test != 0) {
+        rw_environment_accumulation[pixel] = 0.0;
+    }
+}
+
 float Luminance(float3 value) {
     return dot(max(value, 0.0), float3(0.2126, 0.7152, 0.0722));
 }
@@ -351,9 +358,17 @@ bool SamplePathBsdf(
     return IsFinite3(sample_weight) && any(sample_weight > 0.0);
 }
 
-float3 TracePath(float3 origin, float3 direction, inout uint rng) {
+float3 TracePath(
+    float3 origin,
+    float3 direction,
+    inout uint rng,
+    out float3 environment_contribution,
+    out bool environment_reached
+) {
     float3 radiance = 0.0;
     float3 throughput = 1.0;
+    environment_contribution = 0.0;
+    environment_reached = false;
     if (
         !IsFinite3(origin)
         || !IsFinite3(direction)
@@ -391,6 +406,8 @@ float3 TracePath(float3 origin, float3 direction, inout uint rng) {
                 0.0
             ).rgb * param.environment_scale;
             radiance += throughput * environment_radiance;
+            environment_contribution += throughput * environment_radiance;
+            environment_reached = true;
             break;
         }
 
@@ -500,6 +517,7 @@ void main(uint2 pixel_position : SV_DispatchThreadID) {
         rw_accumulation[pixel_position] = 0.0;
         rw_ground_truth[pixel_position] = 0.0;
         rw_ground_truth_preview[pixel_position] = 0.0;
+        ClearEnvironmentDiagnostic(pixel_position);
         return;
     }
 
@@ -507,6 +525,7 @@ void main(uint2 pixel_position : SV_DispatchThreadID) {
         rw_accumulation[pixel_position] = 0.0;
         rw_ground_truth[pixel_position] = 0.0;
         rw_ground_truth_preview[pixel_position] = 0.0;
+        ClearEnvironmentDiagnostic(pixel_position);
         return;
     }
 
@@ -515,6 +534,7 @@ void main(uint2 pixel_position : SV_DispatchThreadID) {
         rw_accumulation[pixel_position] = 0.0;
         rw_ground_truth[pixel_position] = 0.0;
         rw_ground_truth_preview[pixel_position] = 0.0;
+        ClearEnvironmentDiagnostic(pixel_position);
         return;
     }
 
@@ -539,6 +559,7 @@ void main(uint2 pixel_position : SV_DispatchThreadID) {
         rw_accumulation[pixel_position] = 0.0;
         rw_ground_truth[pixel_position] = 0.0;
         rw_ground_truth_preview[pixel_position] = 0.0;
+        ClearEnvironmentDiagnostic(pixel_position);
         return;
     }
     float3 view_direction = position_to_camera * rsqrt(position_distance_squared);
@@ -547,6 +568,12 @@ void main(uint2 pixel_position : SV_DispatchThreadID) {
         param.reset_accumulation != 0
         ? float4(0.0, 0.0, 0.0, 0.0)
         : rw_accumulation[pixel_position];
+    float4 environment_accumulation = 0.0;
+    if (param.radiance_decomposition_test != 0) {
+        environment_accumulation = param.reset_accumulation != 0
+            ? 0.0
+            : rw_environment_accumulation[pixel_position];
+    }
 
     uint pixel_index =
         pixel_position.x + pixel_position.y * output_resolution.x;
@@ -568,12 +595,16 @@ void main(uint2 pixel_position : SV_DispatchThreadID) {
             continue;
         }
 
+        float3 environment_contribution = 0.0;
+        bool environment_reached = false;
         float3 sample_radiance = param.constant_incident_radiance_test != 0
             ? float3(1.0, 1.0, 1.0)
             : TracePath(
                 primary_position + normal * 0.002,
                 direction,
-                rng
+                rng,
+                environment_contribution,
+                environment_reached
             );
         if (IsFinite3(sample_radiance)) {
             float3 sample_weight = Ssr::PrimarySpecularSampleWeight(
@@ -585,10 +616,18 @@ void main(uint2 pixel_position : SV_DispatchThreadID) {
                 primary_roughness
             );
             accumulation.rgb += sample_radiance * sample_weight;
+            if (param.radiance_decomposition_test != 0) {
+                environment_accumulation.rgb +=
+                    environment_contribution * sample_weight;
+                environment_accumulation.a += environment_reached ? 1.0 : 0.0;
+            }
         }
     }
 
     rw_accumulation[pixel_position] = accumulation;
+    if (param.radiance_decomposition_test != 0) {
+        rw_environment_accumulation[pixel_position] = environment_accumulation;
+    }
     float3 resolved = accumulation.a > 0.0
         ? accumulation.rgb / accumulation.a
         : 0.0;

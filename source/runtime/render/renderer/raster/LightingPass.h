@@ -61,6 +61,7 @@ public:
         pass_param.light_buf_hdl      = context.scene.GetGpuSceneRes().light_buf.hdl;
         pass_param.cubemap_handle     = context.textures.cubemap_tex.hdl;
         pass_param.shadow_mask_handle = context.textures.shadow_mask.hdl;
+        pass_param.disable_directional_shadow = 0u;
 
         //context.cmd_list.SetStencilReference(1, 1);
 
@@ -77,6 +78,17 @@ public:
                 //depth_attachment,
                 ColorAttachment(context.textures.lighting_output.tex)
             );
+
+        if (ui_config.ssr_radiance_decomposition_test) {
+            pass_param.disable_directional_shadow = 1u;
+            context.cmd_list.Gfx(pbr_pipeline, context.lighting_data_buffer.buf, context.bdls, pass_param)
+                .Draw(
+                    "Lighting Pass (SSR Unshadowed Diagnostic)",
+                    context.textures.ssr_raster_unshadowed.GetRect2D(),
+                    std::move(RasterTool::GetFullScreenDrawDatas()),
+                    ColorAttachment(context.textures.ssr_raster_unshadowed.tex)
+                );
+        }
     }
 
 private:

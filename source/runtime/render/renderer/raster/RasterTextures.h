@@ -19,7 +19,12 @@ namespace Moer::Render::Raster {
     X(TexHandle, normal, Tex2DTag, TexConfig::Default(PF_A2R10G10B10_UNORM_PACK32).Usage(E_SAMPLED_COLOR))      \
     X(TexHandle, metal_rough_ao, Tex2DTag, TexConfig::Default(PF_R8G8B8A8_UNORM).Usage(E_SAMPLED_COLOR))       \
     X(TexHandle, shadow_mask, Tex2DTag, TexConfig::Default(PF_R8_UNORM).Usage(E_SAMPLED_COLOR))                 \
-    X(TexHandle, lighting_output, Tex2DTag, TexConfig::Default(PF_R16G16B16A16_SFLOAT).Usage(E_SAMPLED_COLOR))  \
+    X(TexHandle, lighting_output, Tex2DTag,                                                                    \
+      TexConfig::Default(PF_R16G16B16A16_SFLOAT)                                                              \
+          .Usage(E_SAMPLED_COLOR | ETextureUsageFlags::TRANSFER_SRC))                                         \
+    X(TexHandle, ssr_raster_unshadowed, Tex2DTag,                                                             \
+      TexConfig::Default(PF_R16G16B16A16_SFLOAT)                                                              \
+          .Usage(E_SAMPLED_COLOR | ETextureUsageFlags::TRANSFER_SRC))                                         \
     X(TexHandle,                                                                                                \
       ao_output,                                                                                                \
       Tex2DTag,                                                                                                 \
@@ -42,6 +47,22 @@ namespace Moer::Render::Raster {
       Tex2DTag,                                                                                                 \
       TexConfig::Default(PF_R16G16B16A16_SFLOAT)                                                                \
           .Usage(E_SAMPLED_COLOR | ETextureUsageFlags::TRANSFER_SRC))                                           \
+    X(TexHandle, ssr_diagnostic_incident, Tex2DTag,                                                            \
+      TexConfig::Default(PF_R16G16B16A16_SFLOAT)                                                              \
+          .Usage(ETextureUsageFlags::SAMPLED | ETextureUsageFlags::UNORDERED_ACCESS                           \
+                 | ETextureUsageFlags::TRANSFER_SRC))                                                         \
+    X(TexHandle, ssr_diagnostic_primary_weight, Tex2DTag,                                                      \
+      TexConfig::Default(PF_R16G16B16A16_SFLOAT)                                                              \
+          .Usage(ETextureUsageFlags::SAMPLED | ETextureUsageFlags::UNORDERED_ACCESS                           \
+                 | ETextureUsageFlags::TRANSFER_SRC))                                                         \
+    X(TexHandle, ssr_diagnostic_hit_direct, Tex2DTag,                                                         \
+      TexConfig::Default(PF_R16G16B16A16_SFLOAT)                                                              \
+          .Usage(ETextureUsageFlags::SAMPLED | ETextureUsageFlags::UNORDERED_ACCESS                           \
+                 | ETextureUsageFlags::TRANSFER_SRC))                                                         \
+    X(TexHandle, ssr_diagnostic_primary_rt, Tex2DTag,                                                         \
+      TexConfig::Default(PF_R16G16B16A16_SFLOAT)                                                              \
+          .Usage(ETextureUsageFlags::SAMPLED | ETextureUsageFlags::UNORDERED_ACCESS                           \
+                 | ETextureUsageFlags::TRANSFER_SRC))                                                         \
     X(TexHandle,                                                                                                \
       ssr_debug_accumulation,                                                                                   \
       Tex2DTag,                                                                                                 \
@@ -78,6 +99,10 @@ namespace Moer::Render::Raster {
       Tex2DTag,                                                                                                 \
       TexConfig::Default(PF_R16G16B16A16_SFLOAT)                                                                \
           .Usage(E_SAMPLED_COLOR | ETextureUsageFlags::UNORDERED_ACCESS))                                       \
+    X(TexHandle, ssr_gt_environment_accumulation, Tex2DTag,                                                    \
+      TexConfig::Default(PF_R32G32B32A32_SFLOAT)                                                              \
+          .Usage(ETextureUsageFlags::SAMPLED | ETextureUsageFlags::UNORDERED_ACCESS                           \
+                 | ETextureUsageFlags::TRANSFER_SRC))                                                         \
     X(TexHandle,                                                                                               \
       ssr_history_radiance_0,                                                                                  \
       Tex2DTag,                                                                                                \

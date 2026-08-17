@@ -77,6 +77,7 @@ REPROJECTION_TENSORS = (
 
 EXPECTED_SSR_RADIANCE_CONTRACT = "primary_indirect_specular_contribution"
 EXPECTED_RASTER_DIRECT_LIGHTING_CONTRACT = "gt_aligned_diffuse_specular"
+EXPECTED_GT_INSTANCE_TRANSFORM_CONTRACT = "vulkan_row_major_object_to_world_v1"
 
 
 @dataclass(frozen=True)
@@ -421,6 +422,25 @@ def load_training_sample(
 
     frame_path = Path(frame_directory)
     metadata = _load_metadata(frame_path)
+    transform_contract = metadata.get("ground_truth_instance_transform_contract")
+    if transform_contract != EXPECTED_GT_INSTANCE_TRANSFORM_CONTRACT:
+        raise ValueError(
+            f"{frame_path / 'metadata.json'} uses GT instance-transform contract "
+            f"{transform_contract or 'legacy_transposed_tlas_instances'!r}; training "
+            f"requires {EXPECTED_GT_INSTANCE_TRANSFORM_CONTRACT!r}. Re-export after "
+            "the Vulkan TLAS object-to-world transform fix."
+        )
+    if metadata.get("diagnostic_constant_incident_radiance", False):
+        raise ValueError(
+            f"{frame_path / 'metadata.json'} is a constant-radiance diagnostic "
+            "capture, not training data. Disable the diagnostic and re-export it."
+        )
+    if metadata.get("diagnostic_radiance_decomposition", False):
+        raise ValueError(
+            f"{frame_path / 'metadata.json'} is an SSR radiance-decomposition "
+            "diagnostic capture, not training data. Disable the diagnostic and "
+            "re-export it for training."
+        )
     entries = _tensor_entries(metadata)
     tensors = {
         name: _load_exported_tensor(frame_path, metadata, entries[name])
@@ -607,9 +627,22 @@ def _load_sequence_frame_directories(sequence_directory: Path) -> tuple[Path, ..
             f"training requires {EXPECTED_RASTER_DIRECT_LIGHTING_CONTRACT!r}. "
             "Re-export after the Raster BRDF fix and do not mix legacy inputs."
         )
+    transform_contract = manifest.get("ground_truth_instance_transform_contract")
+    if transform_contract != EXPECTED_GT_INSTANCE_TRANSFORM_CONTRACT:
+        raise ValueError(
+            f"Sequence {manifest_path} uses GT instance-transform contract "
+            f"{transform_contract or 'legacy_transposed_tlas_instances'!r}; recurrent "
+            f"training requires {EXPECTED_GT_INSTANCE_TRANSFORM_CONTRACT!r}. "
+            "Re-export after the Vulkan TLAS object-to-world transform fix."
+        )
     if manifest.get("diagnostic_constant_incident_radiance", False):
         raise ValueError(
             f"{manifest_path} is an SSR radiance diagnostic capture, "
+            "not a training sequence. Disable the diagnostic and re-export it."
+        )
+    if manifest.get("diagnostic_radiance_decomposition", False):
+        raise ValueError(
+            f"{manifest_path} is an SSR radiance-decomposition diagnostic capture, "
             "not a training sequence. Disable the diagnostic and re-export it."
         )
     frame_entries = manifest.get("frames")

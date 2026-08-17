@@ -828,7 +828,11 @@ void GpuScene::InitRaytracingScene(CommandList& cmd_list) {
 
                 auto& instance = m_res.rt_scene->AddInstance();
                 instance.geom  = it->second;
-                instance.transform        = node.d_world_transform.ToTransposedMatrix3x4f();
+                // VkTransformMatrixKHR is a row-major 3x4 object-to-world
+                // transform. d_world_transform already stores translation in
+                // r0.w/r1.w/r2.w, so transposing here drops translation and
+                // incorrectly rotates every non-identity TLAS instance.
+                instance.transform        = node.d_world_transform.ToMatrix3x4f();
                 instance.flag.need_create = true;
                 instance.custom_index     = tlas_idx;
                 instance.visible_mask     = RTVM_ALL;
@@ -920,7 +924,7 @@ void GpuScene::RebuildRaytracingSceneTlas(CommandList& cmd_list) {
 
                 auto& instance = m_res.rt_scene->AddInstance();
                 instance.geom  = it->second;
-                instance.transform        = node.d_world_transform.ToTransposedMatrix3x4f();
+                instance.transform        = node.d_world_transform.ToMatrix3x4f();
                 instance.flag.need_create = true;
                 instance.custom_index     = tlas_idx;
                 instance.visible_mask     = RTVM_ALL;
@@ -971,7 +975,7 @@ void GpuScene::UpdateRaytracingScene(CommandList& cmd_list) {
 
             if (tlas_instance_idx < m_res.rt_scene->GetInstanceCount()) {
                 auto& instance     = m_res.rt_scene->GetInstance(tlas_instance_idx);
-                instance.transform = node.d_world_transform.ToTransposedMatrix3x4f();
+                instance.transform = node.d_world_transform.ToMatrix3x4f();
                 m_res.rt_scene->MarkModified(instance.instance_id);
 
                 // 同步更新 rt_instance_cache 中的 world_transform

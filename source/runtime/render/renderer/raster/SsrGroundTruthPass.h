@@ -26,6 +26,7 @@ public:
     DEFINE_SHADER_TEX(rw_ground_truth);
     DEFINE_SHADER_TEX(rw_ground_truth_preview);
     DEFINE_SHADER_TLAS(tlas);
+    DEFINE_SHADER_TEX(rw_environment_accumulation);
     DEFINE_SHADER_BINDLESS_ARRAY(bdls);
     DEFINE_SHADER_CONSTANT_STRUCT(SsrGroundTruthParam, param);
     DEFINE_SHADER_ARGS(
@@ -40,6 +41,7 @@ public:
         rw_ground_truth,
         rw_ground_truth_preview,
         tlas,
+        rw_environment_accumulation,
         bdls,
         param
     );
@@ -107,7 +109,9 @@ public:
                     - config.skybox_exposure_correct_factor_log10
                 ) > 1e-6f
                 || reference_constant_incident_radiance_test
-                    != config.ssr_constant_incident_radiance_test)
+                    != config.ssr_constant_incident_radiance_test
+                || reference_radiance_decomposition_test
+                    != config.ssr_radiance_decomposition_test)
         ) {
             Invalidate(config);
         }
@@ -135,6 +139,8 @@ public:
             reference_sky_exposure_log10 = config.skybox_exposure_correct_factor_log10;
             reference_constant_incident_radiance_test =
                 config.ssr_constant_incident_radiance_test;
+            reference_radiance_decomposition_test =
+                config.ssr_radiance_decomposition_test;
             reference_view_valid = true;
         }
 
@@ -195,6 +201,8 @@ public:
         param.material_buf_hdl           = gpu_scene.material_buf.hdl;
         param.constant_incident_radiance_test =
             config.ssr_constant_incident_radiance_test ? 1u : 0u;
+        param.radiance_decomposition_test =
+            config.ssr_radiance_decomposition_test ? 1u : 0u;
 
         const uint2 resolution = uint2(context.textures.ssr_ground_truth.GetSize());
         context.cmd_list
@@ -211,6 +219,7 @@ public:
                 context.textures.ssr_ground_truth.tex,
                 context.textures.ssr_ground_truth_preview.tex,
                 rt_scene->GetTlas(),
+                context.textures.ssr_gt_environment_accumulation.tex,
                 context.bdls,
                 param
             )
@@ -260,6 +269,7 @@ private:
     bool                   reference_sky_exposure_enabled = false;
     float                  reference_sky_exposure_log10   = 0.0f;
     bool                   reference_constant_incident_radiance_test = false;
+    bool                   reference_radiance_decomposition_test = false;
     bool                   reference_view_valid = false;
 };
 

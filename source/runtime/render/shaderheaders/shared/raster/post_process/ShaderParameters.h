@@ -198,6 +198,30 @@ struct SsrDebugAccumulationParam {
     uint accumulated_frames;
 };
 
+struct SsrRadianceDiagnosticParam {
+    float4x4 clip2world;
+    float3   camera_position;
+    uint     stochastic_seed;
+    uint     color_tex;
+    uint     base_color_tex;
+    uint normal_tex;
+    uint depth_tex;
+
+    uint metal_rough_tex;
+    uint hit_data_tex;
+    uint radiance_tex;
+    uint light_buf_hdl;
+
+    uint  force_ground_enable_ssr;
+    float ground_normal_threshold;
+    float ground_roughness_override;
+    uint  padding;
+};
+
+#ifdef __cplusplus
+static_assert(sizeof(SsrRadianceDiagnosticParam) == 128);
+#endif
+
 #ifdef __cplusplus
 static_assert(sizeof(SsrDebugAccumulationParam) == 4);
 #endif
@@ -259,10 +283,11 @@ struct SsrGroundTruthParam {
     uint primitive_buf_hdl;
     uint material_buf_hdl;
     uint constant_incident_radiance_test;
+    uint radiance_decomposition_test;
 };
 
 #ifdef __cplusplus
-static_assert(sizeof(SsrGroundTruthParam) == 96);
+static_assert(sizeof(SsrGroundTruthParam) == 100);
 #endif
 
 struct SmaaSharedPipelineBindlessParam {

@@ -36,10 +36,11 @@ struct MaterialPassBindlessParam {
     uint   shading_mode;
     uint   cubemap_handle;
     uint   shadow_mask_handle;
+    uint   disable_directional_shadow;
 };
 
 #ifdef __cplusplus
-static_assert(sizeof(MaterialPassBindlessParam) == 60);
+static_assert(sizeof(MaterialPassBindlessParam) == 64);
 #endif
 
 // UBO (ConstantBuffer)，需要遵循std140

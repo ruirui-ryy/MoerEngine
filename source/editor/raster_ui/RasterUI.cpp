@@ -669,6 +669,9 @@ void RasterUI::ShowConfig() {
                     "Constant White Incident Radiance Test",
                     &m_config.ssr_constant_incident_radiance_test
                 )) {
+                if (m_config.ssr_constant_incident_radiance_test) {
+                    m_config.ssr_radiance_decomposition_test = false;
+                }
                 m_config.ssr_debug_accumulation_reset_requested = true;
                 m_config.ssr_reuse_reset_requested              = true;
                 m_config.ssr_gt_accumulated_spp                 = 0;
@@ -679,6 +682,26 @@ void RasterUI::ShowConfig() {
             ImGui::TextDisabled(
                 "Diagnostic export only: replaces SSR hit radiance and GT traced radiance with 1. "
                 "Also forces the same ideal-mirror direction; GT 1 spp is sufficient."
+            );
+            ImGui::BeginDisabled(
+                m_config.ssr_sequence_is_recording || m_config.ssr_sequence_is_capturing
+            );
+            if (ImGui::Checkbox(
+                    "Radiance Decomposition Test",
+                    &m_config.ssr_radiance_decomposition_test
+                )) {
+                if (m_config.ssr_radiance_decomposition_test) {
+                    m_config.ssr_constant_incident_radiance_test = false;
+                }
+                m_config.ssr_gt_accumulated_spp = 0;
+                m_config.ssr_gt_is_generating   = false;
+                m_config.ssr_gt_is_ready        = false;
+            }
+            ImGui::EndDisabled();
+            ImGui::TextDisabled(
+                "Diagnostic export only: records SSR incident radiance/weight, Raster lighting "
+                "before AO with and without directional shadows, same-hit RT direct visibility, "
+                "same-direction primary RT agreement, and the GT environment split."
             );
 
             ImGui::Separator();

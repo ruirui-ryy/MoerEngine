@@ -34,11 +34,47 @@ forces the same ideal-mirror direction in SSR and GT, and the script also prints
 `PRIMARY WEIGHT TEST: PASS/FAIL`.
 Constant-radiance diagnostic sequences are rejected by recurrent training.
 
+For a radiance-decomposition capture exported with `Radiance Decomposition
+Test`, run:
+
+```powershell
+python tools/ssr_training/diagnose_radiance_decomposition.py CAPTURE_DIRECTORY
+```
+
+The diagnostic records the SSR incident radiance and primary sample weight,
+Raster lighting before AO with and without directional shadows, and the
+separately accumulated GT environment-path contribution and path count. It also
+evaluates supported direct lighting (directional plus point lights) at the same
+SSR hit for the camera view, the reflected-ray view, and RT visibility. This
+separates unsupported Raster light types, BRDF view-direction changes, and
+Raster/RT visibility. The script reports
+additive linear-HDR energy fractions; GT geometry/emissive energy is total GT
+minus the environment split. Decomposition metadata uses
+New captures use `ssr_radiance_decomposition_v4`; the added primary-ray AOV
+reports whether the exact SSR stochastic ray (including its realtime origin
+bias) hits the TLAS, whether its hit distance agrees with the screen-space hit,
+and how far the reconstructed screen hit lies off the world-space ray. The
+script remains compatible with v2/v3 captures. Both frame and recurrent training loaders
+reject these diagnostic captures. Disable the test before collecting production
+training data.
+
+When `Composite Accumulated 1spp Reference` is enabled and has accumulated at
+least one frame, decomposition export also records the existing FP32 running
+mean as `ssr_long_term_accumulation`. Comparing this with an equal-spp GT removes
+the bias of comparing one stochastic SSR realization with a converged target.
+
 New production sequences also declare
 `raster_direct_lighting_contract = "gt_aligned_diffuse_specular"`. Sequence
 training rejects older captures made with the legacy reversed-F0/specular-only
 Raster BRDF, because their screen-color-at-hit radiance is a different input
 distribution.
+
+Corrected exports additionally declare
+`ground_truth_instance_transform_contract =
+"vulkan_row_major_object_to_world_v1"`. Older captures used a transposed Vulkan
+TLAS instance transform that discarded node translation, so both frame and
+sequence training loaders reject them. Re-export production training data after
+the transform fix; do not mix old GT targets with corrected captures.
 
 ## Dataset layout
 
