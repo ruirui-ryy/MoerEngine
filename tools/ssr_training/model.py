@@ -368,6 +368,7 @@ class TeacherSsrUNet(nn.Module):
         *,
         encoder_dilation: int = 2,
         aspp_dilation_rates: Sequence[int] = (1, 2, 4, 8),
+        output_mode: str = "direct",
     ) -> None:
         super().__init__()
         features = tuple(int(value) for value in feature_channels)
@@ -380,9 +381,12 @@ class TeacherSsrUNet(nn.Module):
             raise ValueError(f"Feature channels must be positive, got {features}")
         if output_channels <= 0:
             raise ValueError("output_channels must be positive")
+        if output_mode not in ("direct", "residual"):
+            raise ValueError("output_mode must be 'direct' or 'residual'")
 
         self.input_channels = 15
         self.output_channels = int(output_channels)
+        self.output_mode = output_mode
         self.feature_channels = features
         self.encoder_dilation = int(encoder_dilation)
         self.radiance_history_encoder = TeacherEncoder(
@@ -416,6 +420,10 @@ class TeacherSsrUNet(nn.Module):
             kernel_size=1,
         )
         self.reset_parameters()
+        if self.output_mode == "residual":
+            nn.init.zeros_(self.output_head.weight)
+            if self.output_head.bias is not None:
+                nn.init.zeros_(self.output_head.bias)
 
     @staticmethod
     def split_inputs(
@@ -469,7 +477,15 @@ class TeacherSsrUNet(nn.Module):
             reversed(fused_features[:-1]),
         ):
             decoder_feature = up_block(decoder_feature, skip)
-        output = torch.sigmoid(self.output_head(decoder_feature))
+        output_logits = self.output_head(decoder_feature)
+        if self.output_mode == "residual":
+            output = torch.clamp(
+                value[:, 0:3] + torch.tanh(output_logits),
+                0.0,
+                1.0,
+            )
+        else:
+            output = torch.sigmoid(output_logits)
         return output, decoder_feature
 
     def forward(self, value: torch.Tensor) -> torch.Tensor:
@@ -502,7 +518,11 @@ def create_baseline_unet(base_channels: int = 16) -> SsrUNet:
     return SsrUNet(feature_channels=features)
 
 
-def create_teacher_unet(base_channels: int = 64) -> TeacherSsrUNet:
+def create_teacher_unet(
+    base_channels: int = 64,
+    *,
+    output_mode: str = "direct",
+) -> TeacherSsrUNet:
     """Construct the paper's five-level dual-stream teacher model."""
 
     if base_channels <= 0:
@@ -514,4 +534,4 @@ def create_teacher_unet(base_channels: int = 64) -> TeacherSsrUNet:
         base_channels * 6,
         base_channels * 8,
     )
-    return TeacherSsrUNet(feature_channels=features)
+    return TeacherSsrUNet(feature_channels=features, output_mode=output_mode)

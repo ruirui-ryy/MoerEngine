@@ -54,6 +54,7 @@ METRIC_NAMES = (
     "vgg_loss",
     "prediction_masked_l1",
     "raw_ssr_masked_l1",
+    "target_masked_luminance",
     "mask_fraction",
     "evaluation_ms_per_clip",
     "evaluation_ms_per_frame",
@@ -121,6 +122,86 @@ def _add_improvement(metrics: dict[str, float]) -> dict[str, float]:
     return metrics
 
 
+def _mean_l1_metrics(records: list[dict[str, Any]]) -> dict[str, float]:
+    names = (
+        "prediction_masked_l1",
+        "raw_ssr_masked_l1",
+        "target_masked_luminance",
+    )
+    metrics = {
+        name: (
+            sum(float(record[name]) for record in records) / len(records)
+            if records
+            else 0.0
+        )
+        for name in names
+    }
+    return _add_improvement(metrics)
+
+
+def _hierarchy_key(sequence_key: str, depth: int) -> str:
+    parts = [part for part in sequence_key.replace("\\", "/").split("/") if part]
+    if not parts:
+        return "__root__"
+    if depth == 1:
+        return parts[0]
+    if len(parts) >= depth + 1:
+        return "/".join(parts[:depth])
+    return f"{parts[0]}/__root__"
+
+
+def _frame_position_bucket(frame_index: int, frame_count: int) -> str:
+    if frame_index == 0:
+        return "initial"
+    if frame_index >= max(1, frame_count - 2):
+        return "late"
+    return "middle"
+
+
+def _target_luminance_bucket(
+    luminance: float,
+    dark_threshold: float,
+    bright_threshold: float,
+) -> str:
+    if luminance < dark_threshold:
+        return "dark"
+    if luminance >= bright_threshold:
+        return "bright"
+    return "medium"
+
+
+def _aggregate_clip_records(
+    records: list[dict[str, Any]],
+    key_function: Any,
+) -> dict[str, dict[str, Any]]:
+    groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for record in records:
+        groups[str(key_function(record))].append(record)
+    return {
+        name: {
+            "clip_count": len(group_records),
+            "metrics": _add_improvement(_mean_metrics(group_records)),
+        }
+        for name, group_records in sorted(groups.items())
+    }
+
+
+def _aggregate_frame_records(
+    records: list[dict[str, Any]],
+    key: str,
+) -> dict[str, dict[str, Any]]:
+    groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for record in records:
+        groups[str(record[key])].append(record)
+    return {
+        name: {
+            "frame_count": len(group_records),
+            "metrics": _mean_l1_metrics(group_records),
+        }
+        for name, group_records in sorted(groups.items())
+    }
+
+
 def _create_spatial_loss(
     checkpoint: dict[str, Any],
     spatial_loss_name: str,
@@ -135,6 +216,9 @@ def _create_spatial_loss(
             _checkpoint_argument(checkpoint, "ms_ssim_weight", 0.9)
         ),
         vgg_weight=float(_checkpoint_argument(checkpoint, "vgg_weight", 0.1)),
+        masked_l1_weight=float(
+            _checkpoint_argument(checkpoint, "masked_l1_weight", 0.0)
+        ),
         vgg_weights_path=vgg_weights,
         vgg_download_directory=vgg_download_directory,
     ).to(device)
@@ -202,6 +286,18 @@ def parse_arguments() -> argparse.Namespace:
         help="Evaluate at most this many clips; zero evaluates all clips",
     )
     parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument(
+        "--dark-luminance-threshold",
+        type=float,
+        default=0.05,
+        help="Upper masked Reinhard-domain GT luminance for the dark bucket",
+    )
+    parser.add_argument(
+        "--bright-luminance-threshold",
+        type=float,
+        default=0.20,
+        help="Lower masked Reinhard-domain GT luminance for the bright bucket",
+    )
     parser.add_argument("--device", default="auto")
     amp_group = parser.add_mutually_exclusive_group()
     amp_group.add_argument("--amp", dest="amp", action="store_true")
@@ -223,6 +319,12 @@ def _validate_arguments(arguments: argparse.Namespace) -> None:
         raise ValueError("preview-clips and maximum-clips must be non-negative")
     if arguments.preview_frame_stride <= 0:
         raise ValueError("preview-frame-stride must be positive")
+    if arguments.dark_luminance_threshold < 0.0:
+        raise ValueError("dark-luminance-threshold must be non-negative")
+    if arguments.bright_luminance_threshold <= arguments.dark_luminance_threshold:
+        raise ValueError(
+            "bright-luminance-threshold must exceed dark-luminance-threshold"
+        )
     if (
         arguments.minimum_mask_fraction is not None
         and not 0.0 <= arguments.minimum_mask_fraction <= 1.0
@@ -322,7 +424,11 @@ def main() -> None:
             f"No {clip_length}-frame clips were found below {dataset_root}"
         )
 
-    model = create_teacher_unet(int(checkpoint["base_channels"])).to(device)
+    output_mode = str(_checkpoint_argument(checkpoint, "output_mode", "direct"))
+    model = create_teacher_unet(
+        int(checkpoint["base_channels"]),
+        output_mode=output_mode,
+    ).to(device)
     model.load_state_dict(checkpoint["model_state_dict"])
     model.eval()
     spatial_loss = _create_spatial_loss(
@@ -352,6 +458,7 @@ def main() -> None:
         )
 
     clip_records: list[dict[str, Any]] = []
+    frame_records: list[dict[str, Any]] = []
     sequence_records: dict[str, list[dict[str, Any]]] = defaultdict(list)
     clips_path = output_directory / "clips.jsonl"
     with clips_path.open("w", encoding="utf-8") as clips_stream:
@@ -390,12 +497,40 @@ def main() -> None:
                 target = sample["target"]
                 mask = sample["mask"]
                 prediction_sequence = torch.cat(predictions, dim=0).float()
+                target_float = target.float()
+                mask_float = mask.float()
+                raw_sequence = sample["current"][:, 0:3].float()
                 frame_prediction_l1 = [
                     float(
                         masked_l1_loss(
                             prediction_sequence[index : index + 1],
-                            target[index : index + 1].float(),
-                            mask[index : index + 1].float(),
+                            target_float[index : index + 1],
+                            mask_float[index : index + 1],
+                        ).item()
+                    )
+                    for index in range(prediction_sequence.shape[0])
+                ]
+                frame_raw_l1 = [
+                    float(
+                        masked_l1_loss(
+                            raw_sequence[index : index + 1],
+                            target_float[index : index + 1],
+                            mask_float[index : index + 1],
+                        ).item()
+                    )
+                    for index in range(prediction_sequence.shape[0])
+                ]
+                target_luminance = (
+                    target_float[:, 0] * 0.2126
+                    + target_float[:, 1] * 0.7152
+                    + target_float[:, 2] * 0.0722
+                )
+                scalar_mask = mask_float[:, 0]
+                frame_target_luminance = [
+                    float(
+                        (
+                            (target_luminance[index] * scalar_mask[index]).sum()
+                            / scalar_mask[index].sum().clamp_min(1.0)
                         ).item()
                     )
                     for index in range(prediction_sequence.shape[0])
@@ -403,9 +538,9 @@ def main() -> None:
                 prediction_l1 = sum(frame_prediction_l1) / len(frame_prediction_l1)
                 raw_l1 = float(
                     masked_l1_loss(
-                        sample["current"][:, 0:3].float(),
-                        target.float(),
-                        mask.float(),
+                        raw_sequence,
+                        target_float,
+                        mask_float,
                     ).item()
                 )
                 values = (total, spatial, temporal, ms_ssim, vgg)
@@ -414,6 +549,14 @@ def main() -> None:
                         f"Non-finite evaluation loss in clip {clip_index}"
                     )
                 sequence_key = _sequence_key(sample["sequence_directory"], dataset_root)
+                average_target_luminance = (
+                    sum(frame_target_luminance) / len(frame_target_luminance)
+                )
+                luminance_bucket = _target_luminance_bucket(
+                    average_target_luminance,
+                    arguments.dark_luminance_threshold,
+                    arguments.bright_luminance_threshold,
+                )
                 record: dict[str, Any] = {
                     "clip_index": clip_index,
                     "sequence": sequence_key,
@@ -428,14 +571,37 @@ def main() -> None:
                     "vgg_loss": float(vgg.item()),
                     "prediction_masked_l1": prediction_l1,
                     "raw_ssr_masked_l1": raw_l1,
-                    "mask_fraction": float(mask.float().mean().item()),
+                    "target_masked_luminance": average_target_luminance,
+                    "target_luminance_bucket": luminance_bucket,
+                    "mask_fraction": float(mask_float.mean().item()),
                     "evaluation_ms_per_clip": elapsed_ms,
                     "evaluation_ms_per_frame": elapsed_ms / prediction_sequence.shape[0],
                     "frame_prediction_masked_l1": frame_prediction_l1,
+                    "frame_raw_ssr_masked_l1": frame_raw_l1,
+                    "frame_target_masked_luminance": frame_target_luminance,
                 }
                 _add_improvement(record)
                 clip_records.append(record)
                 sequence_records[sequence_key].append(record)
+                for frame_index in range(prediction_sequence.shape[0]):
+                    frame_records.append(
+                        {
+                            "sequence": sequence_key,
+                            "frame_index": frame_index,
+                            "frame_position": _frame_position_bucket(
+                                frame_index,
+                                prediction_sequence.shape[0],
+                            ),
+                            "target_luminance_bucket": _target_luminance_bucket(
+                                frame_target_luminance[frame_index],
+                                arguments.dark_luminance_threshold,
+                                arguments.bright_luminance_threshold,
+                            ),
+                            "prediction_masked_l1": frame_prediction_l1[frame_index],
+                            "raw_ssr_masked_l1": frame_raw_l1[frame_index],
+                            "target_masked_luminance": frame_target_luminance[frame_index],
+                        }
+                    )
                 clips_stream.write(json.dumps(record, ensure_ascii=False) + "\n")
                 clips_stream.flush()
 
@@ -467,6 +633,59 @@ def main() -> None:
         }
         for name, records in sorted(sequence_records.items())
     }
+    by_scene = _aggregate_clip_records(
+        clip_records,
+        lambda record: _hierarchy_key(str(record["sequence"]), 1),
+    )
+    by_path = _aggregate_clip_records(
+        clip_records,
+        lambda record: _hierarchy_key(str(record["sequence"]), 2),
+    )
+    target_luminance_groups = _aggregate_clip_records(
+        clip_records,
+        lambda record: record["target_luminance_bucket"],
+    )
+    by_target_luminance = {
+        name: target_luminance_groups[name]
+        for name in ("dark", "medium", "bright")
+        if name in target_luminance_groups
+    }
+    frame_position_groups = _aggregate_frame_records(frame_records, "frame_position")
+    by_frame_position = {
+        name: frame_position_groups[name]
+        for name in ("initial", "middle", "late")
+        if name in frame_position_groups
+    }
+    frame_luminance_groups = _aggregate_frame_records(
+        frame_records,
+        "target_luminance_bucket",
+    )
+    by_frame_target_luminance = {
+        name: frame_luminance_groups[name]
+        for name in ("dark", "medium", "bright")
+        if name in frame_luminance_groups
+    }
+    sequence_summaries = [
+        {
+            "sequence": name,
+            "clip_count": value["clip_count"],
+            "metrics": value["metrics"],
+        }
+        for name, value in by_sequence.items()
+    ]
+    worst_sequences = sorted(
+        sequence_summaries,
+        key=lambda value: value["metrics"]["prediction_masked_l1"],
+        reverse=True,
+    )[:10]
+    most_regressed_sequences = sorted(
+        [
+            value
+            for value in sequence_summaries
+            if value["metrics"]["masked_l1_improvement"] < 0.0
+        ],
+        key=lambda value: value["metrics"]["masked_l1_improvement"],
+    )[:10]
     summary = {
         "checkpoint": str(checkpoint_path),
         "checkpoint_epoch": int(checkpoint.get("epoch", -1)),
@@ -491,9 +710,22 @@ def main() -> None:
             "spatial_weight": spatial_weight,
             "temporal_weight": temporal_weight,
             "temporal_epsilon": temporal_epsilon,
+            "output_mode": output_mode,
+            "masked_l1_weight": float(
+                _checkpoint_argument(checkpoint, "masked_l1_weight", 0.0)
+            ),
+            "dark_luminance_threshold": arguments.dark_luminance_threshold,
+            "bright_luminance_threshold": arguments.bright_luminance_threshold,
         },
         "overall": overall_metrics,
+        "by_scene": by_scene,
+        "by_path": by_path,
+        "by_target_luminance": by_target_luminance,
+        "by_frame_position": by_frame_position,
+        "by_frame_target_luminance": by_frame_target_luminance,
         "by_sequence": by_sequence,
+        "worst_sequences": worst_sequences,
+        "most_regressed_sequences": most_regressed_sequences,
     }
     summary_path = output_directory / "summary.json"
     with summary_path.open("w", encoding="utf-8") as stream:
@@ -506,6 +738,18 @@ def main() -> None:
         f"raw_l1={overall_metrics['raw_ssr_masked_l1']:.6f}, "
         f"improvement={overall_metrics['masked_l1_improvement_ratio']:.2%}; "
         f"outputs={output_directory}"
+    )
+    target_bucket_counts = ", ".join(
+        f"{name}: {value['clip_count']}"
+        for name, value in by_target_luminance.items()
+    )
+    frame_bucket_counts = ", ".join(
+        f"{name}: {value['frame_count']}"
+        for name, value in by_frame_position.items()
+    )
+    print(
+        f"Buckets: target={{{target_bucket_counts}}}, "
+        f"frames={{{frame_bucket_counts}}}"
     )
 
 

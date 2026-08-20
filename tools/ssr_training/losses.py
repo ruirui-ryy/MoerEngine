@@ -638,6 +638,7 @@ class PaperSpatialLoss(nn.Module):
         *,
         ms_ssim_weight: float = 0.9,
         vgg_weight: float = 0.1,
+        masked_l1_weight: float = 0.0,
         vgg_weights_path: str | Path | None = None,
         vgg_download_directory: str | Path | None = None,
     ) -> None:
@@ -646,9 +647,13 @@ class PaperSpatialLoss(nn.Module):
             raise ValueError("Spatial component weights must be non-negative")
         if ms_ssim_weight == 0.0 and vgg_weight == 0.0:
             raise ValueError("At least one spatial component must be enabled")
+        if not 0.0 <= masked_l1_weight <= 1.0:
+            raise ValueError("Masked L1 weight must be in [0,1]")
         self.ms_ssim_weight = float(ms_ssim_weight)
         self.vgg_weight = float(vgg_weight)
+        self.masked_l1_weight = float(masked_l1_weight)
         self.ms_ssim = MaskedMsSsimLoss()
+        self.masked_l1 = MaskedL1Loss()
         self.vgg = (
             MaskedVggPerceptualLoss(
                 vgg_weights_path,
@@ -670,9 +675,18 @@ class PaperSpatialLoss(nn.Module):
             if self.vgg is not None
             else prediction.sum() * 0.0
         )
-        total = (
+        paper_total = (
             self.ms_ssim_weight * ms_ssim_loss
             + self.vgg_weight * vgg_loss
+        )
+        masked_l1_loss = (
+            self.masked_l1(prediction, target, mask)
+            if self.masked_l1_weight > 0.0
+            else prediction.sum() * 0.0
+        )
+        total = (
+            (1.0 - self.masked_l1_weight) * paper_total
+            + self.masked_l1_weight * masked_l1_loss
         )
         return total, ms_ssim_loss, vgg_loss
 

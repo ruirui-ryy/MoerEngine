@@ -315,6 +315,22 @@ uses frozen official ImageNet VGG19 features from `relu1_2`, `relu2_2`,
 these commonly used layers are an explicit implementation choice. No
 `torchvision` installation is required.
 
+For controlled ablations, `train_teacher.py --masked-l1-weight W` blends an
+additional masked L1 term into the paper spatial objective:
+
+```text
+spatial = (1 - W) * paper_spatial + W * masked_L1
+```
+
+The default is `W=0`, so published-loss behavior is unchanged. This option is
+only valid with `--spatial-loss paper`. `--output-mode residual` is a separate
+engineering experiment: its output head is initialized to zero and predicts a
+bounded correction to the current raw SSR RGB. The default `direct` mode keeps
+the paper-style sigmoid prediction. Checkpoints record both choices; resume
+rejects an output-mode mismatch, and the evaluator reconstructs the recorded
+mode automatically. Older checkpoints are treated as `direct` with no added
+masked L1.
+
 ## Single-frame overfit
 
 The default command trains on one fixed, mask-rich `256x256` crop from
@@ -438,6 +454,23 @@ teacher. It discovers every sequence containing both reprojection maps,
 constructs overlapping 10-frame clips, and randomly selects a new mask-rich
 crop whenever a training clip is revisited.
 
+Training defaults to hierarchical scene/path-balanced sequence sampling. The
+top-level directory below the dataset root is the scene, and the next directory
+is the camera path. Sampling first equalizes scenes, then paths inside each
+scene, then clips inside each path. This prevents newly captured variants of a
+single path from suppressing the other views. Use `scene-balanced` for the
+previous inverse-scene-frequency behavior or `shuffle` for uniform clips.
+
+Training crops default to energy-stratified selection: 60% ordinary mask-rich
+crops, 30% candidates with high masked Reinhard-domain GT luminance, and 10%
+dark-target candidates. This keeps useful reflection structures from being
+overwhelmed by large low-energy masks while retaining dark examples that teach
+the network not to invent reflection energy. Validation always uses the
+deterministic ordinary mask crop. The probabilities can be changed with
+`--mask-crop-probability`, `--high-energy-crop-probability`, and
+`--dark-crop-probability`; use `--crop-sampling mask` for the original behavior.
+Every epoch records and prints the actual scene and crop-category counts.
+
 The same augmentation is applied to every frame in a clip. Rotations and
 flips also transform the glossy-lobe direction vectors, both reprojection UV
 fields, and their validity masks, preserving recurrent sampling exactly.
@@ -454,6 +487,36 @@ python tools/ssr_training/train_teacher.py `
     --amp `
     --device cuda
 ```
+
+For the current multi-scene pilot, the new sampling defaults can be written
+explicitly as:
+
+```powershell
+python tools/ssr_training/train_teacher.py `
+    D:\Datasets\MoerSSR\v2\pilot_train `
+    --validation-root D:\Datasets\MoerSSR\v2\pilot_validation `
+    --sequence-sampling scene-path-balanced `
+    --crop-sampling energy-stratified `
+    --mask-crop-probability 0.6 `
+    --high-energy-crop-probability 0.3 `
+    --dark-crop-probability 0.1 `
+    --device cuda
+```
+
+An example loss/output ablation can add either of these arguments while
+leaving every other option and the random seed fixed:
+
+```powershell
+# Paper objective plus 10% masked L1 (experimental)
+--masked-l1-weight 0.1
+
+# Zero-initialized correction to raw SSR (experimental)
+--output-mode residual
+```
+
+Do not compare the checkpoint `best_validation_loss` across different loss
+mixtures. Run `evaluate_teacher.py` on the same held-out set and compare its
+common `prediction_masked_l1` and luminance/path buckets instead.
 
 Defaults follow the published training setup where specified: 100 epochs,
 10-frame clips, `256x256` random crops, AdamW, and learning rate `1e-4`.
@@ -477,6 +540,10 @@ The output directory contains:
 - `metrics.jsonl`: one train/validation record per epoch;
 - `teacher_latest.pt`: most recent resumable checkpoint;
 - `teacher_best.pt`: checkpoint with the lowest validation loss.
+
+On CUDA, every epoch record and console summary also reports peak allocated
+and reserved VRAM. Use the reserved value when deciding whether a model and
+batch size leave enough headroom for a long training run.
 
 Resume after interruption with the same architectural and dataset arguments:
 
@@ -515,7 +582,15 @@ specified. It writes:
 - `summary.json`: overall and per-sequence loss statistics;
 - `clips.jsonl`: crop, source frames, timings, and metrics for every clip;
 - `previews/`: noisy SSR, recurrent feedback, GT, prediction, error, and mask
-  comparison sheets for the first three clips by default.
+comparison sheets for the first three clips by default.
+
+`summary.json` also reports per-scene and per-camera-path metrics, masked target
+luminance buckets (`dark`, `medium`, and `bright`), recurrent frame-position
+buckets (`initial`, `middle`, and `late`), the ten highest-error sequences, and
+the ten sequences with the largest regression relative to raw SSR. The default
+Reinhard-domain luminance thresholds are `0.05` and `0.20`; override them with
+`--dark-luminance-threshold` and `--bright-luminance-threshold` when auditing a
+different radiance distribution.
 
 In addition to the paper spatial and temporal losses, evaluation reports
 masked L1 for both the Teacher prediction and raw noisy SSR. The

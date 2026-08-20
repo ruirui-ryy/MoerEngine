@@ -139,6 +139,7 @@ class SsrTrainingSequence:
     frame_directories: tuple[Path, ...]
     sequence_directory: Path
     crop_origin: tuple[int, int]
+    crop_sampling_category: str
 
     def validate(self) -> None:
         if self.current.ndim != 4:
@@ -729,12 +730,15 @@ def _random_origin_containing_pixel(
 
 
 def _choose_sequence_crop_origin(
+    ground_truth_maps: Sequence[np.ndarray],
     ground_truth_masks: Sequence[np.ndarray],
+    tone_map_targets: Sequence[bool],
     frame_size: tuple[int, int],
     crop_size: tuple[int, int],
     rng: np.random.Generator,
     minimum_mask_fraction: float,
     attempts: int,
+    sampling_category: str,
 ) -> tuple[int, int]:
     height, width = frame_size
     crop_height, crop_width = crop_size
@@ -746,8 +750,17 @@ def _choose_sequence_crop_origin(
         for mask in ground_truth_masks
     ]
     nonempty_indices = [indices for indices in reflective_indices if indices.size]
+    if sampling_category not in ("mask", "high_energy", "dark"):
+        raise ValueError(f"Unsupported crop sampling category {sampling_category!r}")
+
     best_origin: tuple[int, int] | None = None
+    fallback_origin: tuple[int, int] | None = None
     best_fraction = -1.0
+    best_energy = (
+        -float("inf")
+        if sampling_category == "high_energy"
+        else float("inf")
+    )
     for _ in range(max(attempts, 1)):
         if not nonempty_indices:
             top = int(rng.integers(0, height - crop_height + 1))
@@ -766,26 +779,59 @@ def _choose_sequence_crop_origin(
             )
 
         top, left = candidate
-        average_fraction = float(
-            np.mean(
-                [
-                    np.mean(
-                        mask[
-                            top : top + crop_height,
-                            left : left + crop_width,
-                        ]
-                        > 0.5
-                    )
-                    for mask in ground_truth_masks
-                ]
+        mask_count = 0
+        target_energy = 0.0
+        for ground_truth, should_tone_map in zip(
+            ground_truth_maps,
+            tone_map_targets,
+        ):
+            region = np.asarray(
+                ground_truth[
+                    top : top + crop_height,
+                    left : left + crop_width,
+                ],
+                dtype=np.float32,
             )
-        )
+            region_mask = region[..., 3] > 0.5
+            current_mask_count = int(region_mask.sum())
+            mask_count += current_mask_count
+            if current_mask_count == 0 or sampling_category == "mask":
+                continue
+            rgb = np.maximum(region[..., :3], 0.0)
+            if should_tone_map:
+                rgb = rgb / (1.0 + rgb)
+            luminance = (
+                rgb[..., 0] * 0.2126
+                + rgb[..., 1] * 0.7152
+                + rgb[..., 2] * 0.0722
+            )
+            target_energy += float(luminance[region_mask].sum())
+
+        total_pixels = len(ground_truth_masks) * crop_height * crop_width
+        average_fraction = mask_count / max(total_pixels, 1)
         if average_fraction > best_fraction:
             best_fraction = average_fraction
-            best_origin = candidate
-        if average_fraction >= minimum_mask_fraction:
+            fallback_origin = candidate
+        if (
+            sampling_category == "mask"
+            and average_fraction >= minimum_mask_fraction
+        ):
             return candidate
+        if average_fraction < minimum_mask_fraction:
+            continue
 
+        average_energy = target_energy / max(mask_count, 1)
+        is_better_energy = (
+            average_energy > best_energy
+            if sampling_category == "high_energy"
+            else average_energy < best_energy
+        )
+        if is_better_energy:
+            best_energy = average_energy
+            best_origin = candidate
+
+    if best_origin is None:
+        best_origin = fallback_origin
     if best_origin is None:
         raise RuntimeError("Failed to select an SSR sequence crop")
     return best_origin
@@ -839,6 +885,7 @@ def load_training_sequence(
     apply_reinhard: bool = True,
     minimum_mask_fraction: float = 0.01,
     crop_attempts: int = 32,
+    crop_sampling_category: str = "mask",
     rng: np.random.Generator | None = None,
 ) -> SsrTrainingSequence:
     """Load a recurrent clip using one spatial crop for every frame.
@@ -905,12 +952,18 @@ def load_training_sequence(
     ground_truth_masks = [value[..., 3] for value in ground_truth_maps]
     if crop_origin is None:
         selected_crop_origin = _choose_sequence_crop_origin(
+            ground_truth_maps,
             ground_truth_masks,
+            [
+                _should_tone_map(metadata, apply_reinhard)
+                for metadata in frame_metadata
+            ],
             full_size,
             selected_crop_size,
             generator,
             minimum_mask_fraction,
             crop_attempts,
+            crop_sampling_category,
         )
     else:
         selected_crop_origin = int(crop_origin[0]), int(crop_origin[1])
@@ -1022,6 +1075,7 @@ def load_training_sequence(
         frame_directories=frames,
         sequence_directory=Path(sequence_directory),
         crop_origin=selected_crop_origin,
+        crop_sampling_category=crop_sampling_category,
     )
     sequence.validate()
     return sequence
@@ -1046,6 +1100,10 @@ class SsrSequenceDataset(TorchDataset):
         apply_reinhard: bool = True,
         minimum_mask_fraction: float = 0.01,
         crop_attempts: int = 32,
+        crop_sampling: str = "mask",
+        mask_crop_probability: float = 0.6,
+        high_energy_crop_probability: float = 0.3,
+        dark_crop_probability: float = 0.1,
         seed: int | None = None,
         random_crop_each_access: bool = True,
     ) -> None:
@@ -1057,6 +1115,22 @@ class SsrSequenceDataset(TorchDataset):
             raise ValueError("clip_stride must be positive")
         if not 0.0 <= minimum_mask_fraction <= 1.0:
             raise ValueError("minimum_mask_fraction must be in [0,1]")
+        if crop_sampling not in ("mask", "energy-stratified"):
+            raise ValueError(
+                "crop_sampling must be 'mask' or 'energy-stratified'"
+            )
+        crop_probabilities = np.asarray(
+            (
+                mask_crop_probability,
+                high_energy_crop_probability,
+                dark_crop_probability,
+            ),
+            dtype=np.float64,
+        )
+        if np.any(crop_probabilities < 0.0) or crop_probabilities.sum() <= 0.0:
+            raise ValueError(
+                "Crop sampling probabilities must be non-negative and sum above zero"
+            )
 
         if isinstance(sequence_directories, (str, Path)):
             directories = discover_sequence_directories(sequence_directories)
@@ -1089,6 +1163,10 @@ class SsrSequenceDataset(TorchDataset):
         self.apply_reinhard = apply_reinhard
         self.minimum_mask_fraction = minimum_mask_fraction
         self.crop_attempts = crop_attempts
+        self.crop_sampling = crop_sampling
+        self.crop_sampling_probabilities = (
+            crop_probabilities / crop_probabilities.sum()
+        )
         self.seed = seed
         self.random_crop_each_access = random_crop_each_access
         self._main_process_rng = np.random.default_rng(seed)
@@ -1126,6 +1204,14 @@ class SsrSequenceDataset(TorchDataset):
                 np.random.SeedSequence((self.seed or 0, index))
             )
         )
+        crop_sampling_category = "mask"
+        if self.crop_sampling == "energy-stratified":
+            crop_sampling_category = str(
+                rng.choice(
+                    ("mask", "high_energy", "dark"),
+                    p=self.crop_sampling_probabilities,
+                )
+            )
         sequence = load_training_sequence(
             clip.frame_directories,
             sequence_directory=clip.sequence_directory,
@@ -1133,6 +1219,7 @@ class SsrSequenceDataset(TorchDataset):
             apply_reinhard=self.apply_reinhard,
             minimum_mask_fraction=self.minimum_mask_fraction,
             crop_attempts=self.crop_attempts,
+            crop_sampling_category=crop_sampling_category,
             rng=rng,
         )
         return {
@@ -1149,6 +1236,7 @@ class SsrSequenceDataset(TorchDataset):
             ],
             "start_frame": clip.start_frame,
             "crop_origin": sequence.crop_origin,
+            "crop_sampling_category": sequence.crop_sampling_category,
         }
 
 

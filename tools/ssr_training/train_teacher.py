@@ -6,13 +6,14 @@ import argparse
 import json
 import random
 import time
+from collections import Counter
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import torch
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, WeightedRandomSampler
 
 try:
     from .augmentation import AugmentedSsrSequenceDataset
@@ -109,6 +110,100 @@ def _split_sequences(
     )
 
 
+def _sequence_group_name(sequence_directory: Path, dataset_root: Path) -> str:
+    """Return the top-level scene/group below a dataset root."""
+
+    try:
+        relative = sequence_directory.resolve().relative_to(dataset_root.resolve())
+    except ValueError:
+        return sequence_directory.parent.name or sequence_directory.name
+    return relative.parts[0] if len(relative.parts) > 1 else sequence_directory.name
+
+
+def _sequence_groups(
+    sequences: list[Path],
+    dataset_root: Path,
+) -> dict[str, str]:
+    return {
+        str(sequence.resolve()): _sequence_group_name(sequence, dataset_root)
+        for sequence in sequences
+    }
+
+
+def _sequence_path_name(sequence_directory: Path, dataset_root: Path) -> str:
+    """Return the scene/path hierarchy below a dataset root."""
+
+    try:
+        relative = sequence_directory.resolve().relative_to(dataset_root.resolve())
+    except ValueError:
+        parent = sequence_directory.parent.name or "__root__"
+        return f"{parent}/__root__"
+    if len(relative.parts) >= 3:
+        return "/".join(relative.parts[:2])
+    scene = relative.parts[0] if relative.parts else sequence_directory.name
+    return f"{scene}/__root__"
+
+
+def _sequence_paths(
+    sequences: list[Path],
+    dataset_root: Path,
+) -> dict[str, str]:
+    return {
+        str(sequence.resolve()): _sequence_path_name(sequence, dataset_root)
+        for sequence in sequences
+    }
+
+
+def _scene_balanced_sample_weights(
+    dataset: SsrSequenceDataset,
+    group_by_sequence: dict[str, str],
+) -> tuple[torch.Tensor, dict[str, int]]:
+    clip_groups = [
+        group_by_sequence[str(clip.sequence_directory.resolve())]
+        for clip in dataset.clips
+    ]
+    group_counts = Counter(clip_groups)
+    weights = torch.tensor(
+        [1.0 / group_counts[group] for group in clip_groups],
+        dtype=torch.double,
+    )
+    return weights, dict(sorted(group_counts.items()))
+
+
+def _scene_path_balanced_sample_weights(
+    dataset: SsrSequenceDataset,
+    scene_by_sequence: dict[str, str],
+    path_by_sequence: dict[str, str],
+) -> tuple[torch.Tensor, dict[str, int], dict[str, int]]:
+    """Equalize scenes, then paths within each scene, then clips per path."""
+
+    clip_scenes: list[str] = []
+    clip_paths: list[str] = []
+    paths_by_scene: dict[str, set[str]] = {}
+    for clip in dataset.clips:
+        sequence = str(clip.sequence_directory.resolve())
+        scene = scene_by_sequence[sequence]
+        path = path_by_sequence[sequence]
+        clip_scenes.append(scene)
+        clip_paths.append(path)
+        paths_by_scene.setdefault(scene, set()).add(path)
+
+    scene_counts = Counter(clip_scenes)
+    path_counts = Counter(clip_paths)
+    weights = torch.tensor(
+        [
+            1.0 / (len(paths_by_scene[scene]) * path_counts[path])
+            for scene, path in zip(clip_scenes, clip_paths)
+        ],
+        dtype=torch.double,
+    )
+    return (
+        weights,
+        dict(sorted(scene_counts.items())),
+        dict(sorted(path_counts.items())),
+    )
+
+
 def _move_batch_to_device(
     batch: dict[str, Any],
     device: torch.device,
@@ -129,6 +224,7 @@ def _create_loss_functions(
         spatial: torch.nn.Module = PaperSpatialLoss(
             ms_ssim_weight=arguments.ms_ssim_weight,
             vgg_weight=arguments.vgg_weight,
+            masked_l1_weight=arguments.masked_l1_weight,
             vgg_weights_path=arguments.vgg_weights,
             vgg_download_directory=arguments.vgg_download_directory,
         ).to(device)
@@ -151,13 +247,20 @@ def _run_epoch(
     gradient_clip: float,
     maximum_steps: int,
     amp_enabled: bool,
-) -> tuple[dict[str, float], int]:
+    sequence_groups: dict[str, str],
+    sequence_paths: dict[str, str],
+) -> tuple[dict[str, Any], int]:
     is_training = optimizer is not None
     model.train(is_training)
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
     totals = {name: 0.0 for name in LOSS_NAMES}
     gradient_norm_total = 0.0
     finite_gradient_count = 0
     gradient_overflow_steps = 0
+    sampled_groups: Counter[str] = Counter()
+    sampled_paths: Counter[str] = Counter()
+    sampled_crop_categories: Counter[str] = Counter()
     batch_count = 0
     context = nullcontext() if is_training else torch.no_grad()
     with context:
@@ -165,6 +268,12 @@ def _run_epoch(
             if maximum_steps > 0 and batch_count >= maximum_steps:
                 break
             sample = _move_batch_to_device(batch, device)
+            for sequence_directory in batch.get("sequence_directory", []):
+                resolved = str(Path(sequence_directory).resolve())
+                sampled_groups[sequence_groups.get(resolved, "unknown")] += 1
+                sampled_paths[sequence_paths.get(resolved, "unknown")] += 1
+            for category in batch.get("crop_sampling_category", []):
+                sampled_crop_categories[str(category)] += 1
             if optimizer is not None:
                 optimizer.zero_grad(set_to_none=True)
             with torch.autocast(
@@ -244,6 +353,20 @@ def _run_epoch(
         name: value / batch_count
         for name, value in totals.items()
     }
+    metrics["sampled_groups"] = dict(sorted(sampled_groups.items()))
+    metrics["sampled_paths"] = dict(sorted(sampled_paths.items()))
+    metrics["sampled_crop_categories"] = dict(
+        sorted(sampled_crop_categories.items())
+    )
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+        bytes_per_mib = 1024.0 * 1024.0
+        metrics["peak_cuda_allocated_mib"] = (
+            torch.cuda.max_memory_allocated(device) / bytes_per_mib
+        )
+        metrics["peak_cuda_reserved_mib"] = (
+            torch.cuda.max_memory_reserved(device) / bytes_per_mib
+        )
     if is_training:
         metrics["gradient_norm"] = (
             gradient_norm_total / finite_gradient_count
@@ -327,6 +450,19 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--clip-stride", type=int, default=1)
     parser.add_argument("--crop-size", type=int, default=256)
     parser.add_argument("--minimum-mask-fraction", type=float, default=0.01)
+    parser.add_argument(
+        "--sequence-sampling",
+        choices=("shuffle", "scene-balanced", "scene-path-balanced"),
+        default="scene-path-balanced",
+    )
+    parser.add_argument(
+        "--crop-sampling",
+        choices=("mask", "energy-stratified"),
+        default="energy-stratified",
+    )
+    parser.add_argument("--mask-crop-probability", type=float, default=0.6)
+    parser.add_argument("--high-energy-crop-probability", type=float, default=0.3)
+    parser.add_argument("--dark-crop-probability", type=float, default=0.1)
     parser.add_argument("--validation-fraction", type=float, default=0.1)
     parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--num-workers", type=int, default=0)
@@ -339,6 +475,12 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--spatial-loss", choices=("paper", "l1"), default="paper")
     parser.add_argument("--ms-ssim-weight", type=float, default=0.9)
     parser.add_argument("--vgg-weight", type=float, default=0.1)
+    parser.add_argument(
+        "--masked-l1-weight",
+        type=float,
+        default=0.0,
+        help="Blend masked L1 into Paper loss; 0.1 means 90% Paper + 10% L1",
+    )
     parser.add_argument("--vgg-weights", type=Path, default=None)
     parser.add_argument(
         "--vgg-download-directory",
@@ -357,6 +499,11 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--resume", type=Path, default=None)
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--device", default="auto")
+    parser.add_argument(
+        "--output-mode",
+        choices=("direct", "residual"),
+        default="direct",
+    )
     return parser.parse_args()
 
 
@@ -381,6 +528,18 @@ def _validate_arguments(arguments: argparse.Namespace) -> None:
         raise ValueError("validation-fraction must be in [0,1)")
     if not 0.0 <= arguments.minimum_mask_fraction <= 1.0:
         raise ValueError("minimum-mask-fraction must be in [0,1]")
+    crop_probabilities = (
+        arguments.mask_crop_probability,
+        arguments.high_energy_crop_probability,
+        arguments.dark_crop_probability,
+    )
+    if any(value < 0.0 for value in crop_probabilities):
+        raise ValueError("crop probabilities must be non-negative")
+    if (
+        arguments.crop_sampling == "energy-stratified"
+        and sum(crop_probabilities) <= 0.0
+    ):
+        raise ValueError("energy-stratified crop probabilities must sum above zero")
     if not 0.0 <= arguments.horizontal_flip_probability <= 1.0:
         raise ValueError("horizontal-flip-probability must be in [0,1]")
     if not 0.0 <= arguments.vertical_flip_probability <= 1.0:
@@ -395,6 +554,10 @@ def _validate_arguments(arguments: argparse.Namespace) -> None:
         raise ValueError("at least one spatiotemporal component must be enabled")
     if arguments.ms_ssim_weight < 0.0 or arguments.vgg_weight < 0.0:
         raise ValueError("spatial component weights must be non-negative")
+    if not 0.0 <= arguments.masked_l1_weight <= 1.0:
+        raise ValueError("masked-l1-weight must be in [0,1]")
+    if arguments.spatial_loss != "paper" and arguments.masked_l1_weight > 0.0:
+        raise ValueError("masked-l1-weight is only valid with --spatial-loss paper")
     if arguments.spatial_loss == "paper" and arguments.ms_ssim_weight == 0.0 and arguments.vgg_weight == 0.0:
         raise ValueError("at least one paper spatial component must be enabled")
     if arguments.temporal_epsilon <= 0.0:
@@ -423,12 +586,32 @@ def main() -> None:
         validation_fraction=arguments.validation_fraction,
         seed=arguments.seed,
     )
+    dataset_root = arguments.dataset_root.resolve()
+    validation_root = (
+        arguments.validation_root.resolve()
+        if arguments.validation_root
+        else dataset_root
+    )
+    train_sequence_groups = _sequence_groups(train_sequences, dataset_root)
+    train_sequence_paths = _sequence_paths(train_sequences, dataset_root)
+    validation_sequence_groups = _sequence_groups(
+        validation_sequences,
+        validation_root,
+    )
+    validation_sequence_paths = _sequence_paths(
+        validation_sequences,
+        validation_root,
+    )
     train_base = SsrSequenceDataset(
         train_sequences,
         clip_length=arguments.clip_length,
         clip_stride=arguments.clip_stride,
         crop_size=arguments.crop_size,
         minimum_mask_fraction=arguments.minimum_mask_fraction,
+        crop_sampling=arguments.crop_sampling,
+        mask_crop_probability=arguments.mask_crop_probability,
+        high_energy_crop_probability=arguments.high_energy_crop_probability,
+        dark_crop_probability=arguments.dark_crop_probability,
         seed=arguments.seed,
         random_crop_each_access=True,
     )
@@ -458,9 +641,34 @@ def main() -> None:
         "pin_memory": device.type == "cuda",
         "persistent_workers": arguments.num_workers > 0,
     }
+    train_sampler = None
+    scene_weights, train_group_clip_counts = _scene_balanced_sample_weights(
+        train_base,
+        train_sequence_groups,
+    )
+    path_weights, _, train_path_clip_counts = _scene_path_balanced_sample_weights(
+        train_base,
+        train_sequence_groups,
+        train_sequence_paths,
+    )
+    if arguments.sequence_sampling == "scene-balanced":
+        train_sampler = WeightedRandomSampler(
+            scene_weights,
+            num_samples=len(train_base),
+            replacement=True,
+            generator=loader_generator,
+        )
+    elif arguments.sequence_sampling == "scene-path-balanced":
+        train_sampler = WeightedRandomSampler(
+            path_weights,
+            num_samples=len(train_base),
+            replacement=True,
+            generator=loader_generator,
+        )
     train_loader = DataLoader(
         train_dataset,
-        shuffle=True,
+        shuffle=train_sampler is None,
+        sampler=train_sampler,
         generator=loader_generator,
         **loader_options,
     )
@@ -470,7 +678,10 @@ def main() -> None:
         else None
     )
 
-    model = create_teacher_unet(arguments.base_channels).to(device)
+    model = create_teacher_unet(
+        arguments.base_channels,
+        output_mode=arguments.output_mode,
+    ).to(device)
     spatial_loss, temporal_loss = _create_loss_functions(arguments, device)
     optimizer = torch.optim.AdamW(
         model.parameters(),
@@ -490,6 +701,14 @@ def main() -> None:
                 "Resume base width does not match --base-channels: "
                 f"{checkpoint['base_channels']} vs {arguments.base_channels}"
             )
+        checkpoint_output_mode = str(
+            checkpoint.get("arguments", {}).get("output_mode", "direct")
+        )
+        if checkpoint_output_mode != arguments.output_mode:
+            raise ValueError(
+                "Resume output mode does not match --output-mode: "
+                f"{checkpoint_output_mode} vs {arguments.output_mode}"
+            )
         model.load_state_dict(checkpoint["model_state_dict"])
         optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
         scaler.load_state_dict(checkpoint.get("scaler_state_dict", {}))
@@ -498,11 +717,13 @@ def main() -> None:
         best_validation_loss = float(checkpoint.get("best_validation_loss", float("inf")))
         random.setstate(checkpoint["python_random_state"])
         np.random.set_state(checkpoint["numpy_random_state"])
-        torch.set_rng_state(checkpoint["torch_random_state"])
+        torch.set_rng_state(checkpoint["torch_random_state"].cpu())
         if torch.cuda.is_available() and checkpoint.get("cuda_random_state") is not None:
-            torch.cuda.set_rng_state_all(checkpoint["cuda_random_state"])
+            torch.cuda.set_rng_state_all(
+                [state.cpu() for state in checkpoint["cuda_random_state"]]
+            )
         if "loader_generator_state" in checkpoint:
-            loader_generator.set_state(checkpoint["loader_generator_state"])
+            loader_generator.set_state(checkpoint["loader_generator_state"].cpu())
         if "train_crop_rng_state" in checkpoint:
             train_base.set_main_rng_state(checkpoint["train_crop_rng_state"])
 
@@ -518,6 +739,8 @@ def main() -> None:
         "train_sequences": [str(path) for path in train_sequences],
         "validation_sequences": [str(path) for path in validation_sequences],
         "train_clip_count": len(train_base),
+        "train_group_clip_counts": train_group_clip_counts,
+        "train_path_clip_counts": train_path_clip_counts,
         "validation_clip_count": len(validation_dataset) if validation_dataset else 0,
     }
     with (output_directory / "training_config.json").open("w", encoding="utf-8") as stream:
@@ -529,6 +752,11 @@ def main() -> None:
         f"train_clips={len(train_base)}, validation_clips={configuration['validation_clip_count']}"
     )
     print(f"Sequence split: {split_mode}")
+    print(
+        f"Sampling: sequences={arguments.sequence_sampling}, "
+        f"crops={arguments.crop_sampling}, groups={train_group_clip_counts}"
+    )
+    print(f"Sampling paths: {train_path_clip_counts}")
     if split_mode == "shared_single_sequence":
         print("WARNING: training and validation share one sequence; use this only for pipeline checks.")
 
@@ -548,6 +776,8 @@ def main() -> None:
             gradient_clip=arguments.gradient_clip,
             maximum_steps=arguments.steps_per_epoch,
             amp_enabled=amp_enabled,
+            sequence_groups=train_sequence_groups,
+            sequence_paths=train_sequence_paths,
         )
         global_step += train_steps
         validation_metrics = None
@@ -565,6 +795,8 @@ def main() -> None:
                 gradient_clip=arguments.gradient_clip,
                 maximum_steps=arguments.validation_steps,
                 amp_enabled=amp_enabled,
+                sequence_groups=validation_sequence_groups,
+                sequence_paths=validation_sequence_paths,
             )
 
         elapsed = time.perf_counter() - start_time
@@ -586,11 +818,21 @@ def main() -> None:
             f"epoch {epoch:4d}/{arguments.epochs}: train={train_metrics['loss']:.6f}"
             f"{validation_text}, grad={train_metrics['gradient_norm']:.4f}, elapsed={elapsed:.1f}s"
             + (
+                f", peak_vram={train_metrics['peak_cuda_reserved_mib']:.0f} MiB"
+                if "peak_cuda_reserved_mib" in train_metrics
+                else ""
+            )
+            + (
                 f", gradient_overflows={train_metrics['gradient_overflow_steps']}"
                 if train_metrics["gradient_overflow_steps"] > 0
                 else ""
             )
         )
+        print(
+            f"  sampled groups={train_metrics['sampled_groups']}, "
+            f"crops={train_metrics['sampled_crop_categories']}"
+        )
+        print(f"  sampled paths={train_metrics['sampled_paths']}")
 
         validation_value = (
             validation_metrics["loss"]
