@@ -225,6 +225,11 @@ def _create_loss_functions(
             ms_ssim_weight=arguments.ms_ssim_weight,
             vgg_weight=arguments.vgg_weight,
             masked_l1_weight=arguments.masked_l1_weight,
+            masked_chroma_weight=arguments.masked_chroma_weight,
+            masked_chroma_direction_weight=(
+                arguments.masked_chroma_direction_weight
+            ),
+            target_chroma_gain=arguments.target_chroma_gain,
             vgg_weights_path=arguments.vgg_weights,
             vgg_download_directory=arguments.vgg_download_directory,
         ).to(device)
@@ -261,6 +266,7 @@ def _run_epoch(
     sampled_groups: Counter[str] = Counter()
     sampled_paths: Counter[str] = Counter()
     sampled_crop_categories: Counter[str] = Counter()
+    sampled_deployment_scales: Counter[str] = Counter()
     batch_count = 0
     context = nullcontext() if is_training else torch.no_grad()
     with context:
@@ -274,6 +280,10 @@ def _run_epoch(
                 sampled_paths[sequence_paths.get(resolved, "unknown")] += 1
             for category in batch.get("crop_sampling_category", []):
                 sampled_crop_categories[str(category)] += 1
+            scaled_values = batch.get("deployment_scaled", [])
+            for scaled in scaled_values:
+                is_scaled = bool(scaled.item()) if hasattr(scaled, "item") else bool(scaled)
+                sampled_deployment_scales["scaled" if is_scaled else "native"] += 1
             if optimizer is not None:
                 optimizer.zero_grad(set_to_none=True)
             with torch.autocast(
@@ -357,6 +367,9 @@ def _run_epoch(
     metrics["sampled_paths"] = dict(sorted(sampled_paths.items()))
     metrics["sampled_crop_categories"] = dict(
         sorted(sampled_crop_categories.items())
+    )
+    metrics["sampled_deployment_scales"] = dict(
+        sorted(sampled_deployment_scales.items())
     )
     if device.type == "cuda":
         torch.cuda.synchronize(device)
@@ -449,6 +462,21 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--clip-length", type=int, default=10)
     parser.add_argument("--clip-stride", type=int, default=1)
     parser.add_argument("--crop-size", type=int, default=256)
+    parser.add_argument(
+        "--deployment-scale-probability",
+        type=float,
+        default=0.0,
+        help=(
+            "Probability of loading crop-size * deployment-scale-factor and "
+            "downsampling it with the runtime feature contract."
+        ),
+    )
+    parser.add_argument(
+        "--deployment-scale-factor",
+        type=int,
+        default=4,
+        help="Linear source-crop scale for deployment-distribution samples",
+    )
     parser.add_argument("--minimum-mask-fraction", type=float, default=0.01)
     parser.add_argument(
         "--sequence-sampling",
@@ -462,6 +490,7 @@ def parse_arguments() -> argparse.Namespace:
     )
     parser.add_argument("--mask-crop-probability", type=float, default=0.6)
     parser.add_argument("--high-energy-crop-probability", type=float, default=0.3)
+    parser.add_argument("--high-chroma-crop-probability", type=float, default=0.0)
     parser.add_argument("--dark-crop-probability", type=float, default=0.1)
     parser.add_argument("--validation-fraction", type=float, default=0.1)
     parser.add_argument("--batch-size", type=int, default=1)
@@ -479,7 +508,34 @@ def parse_arguments() -> argparse.Namespace:
         "--masked-l1-weight",
         type=float,
         default=0.0,
-        help="Blend masked L1 into Paper loss; 0.1 means 90% Paper + 10% L1",
+        help="Blend masked L1 into Paper loss; 0.1 means 90%% Paper + 10%% L1",
+    )
+    parser.add_argument(
+        "--masked-chroma-weight",
+        type=float,
+        default=0.0,
+        help=(
+            "Blend masked YCoCg opponent-chroma L1 into Paper loss without "
+            "directly increasing luminance; 0 preserves the paper baseline"
+        ),
+    )
+    parser.add_argument(
+        "--target-chroma-gain",
+        type=float,
+        default=0.0,
+        help=(
+            "Increase opponent-chroma loss weight on saturated GT pixels; "
+            "the weighted loss is normalized, and 0 preserves uniform weighting"
+        ),
+    )
+    parser.add_argument(
+        "--masked-chroma-direction-weight",
+        type=float,
+        default=0.0,
+        help=(
+            "Blend target-chroma-weighted angular hue loss into Paper loss; "
+            "0 preserves the previous objective"
+        ),
     )
     parser.add_argument("--vgg-weights", type=Path, default=None)
     parser.add_argument(
@@ -513,6 +569,7 @@ def _validate_arguments(arguments: argparse.Namespace) -> None:
         "clip_length",
         "clip_stride",
         "crop_size",
+        "deployment_scale_factor",
         "batch_size",
         "base_channels",
         "checkpoint_every",
@@ -528,9 +585,12 @@ def _validate_arguments(arguments: argparse.Namespace) -> None:
         raise ValueError("validation-fraction must be in [0,1)")
     if not 0.0 <= arguments.minimum_mask_fraction <= 1.0:
         raise ValueError("minimum-mask-fraction must be in [0,1]")
+    if not 0.0 <= arguments.deployment_scale_probability <= 1.0:
+        raise ValueError("deployment-scale-probability must be in [0,1]")
     crop_probabilities = (
         arguments.mask_crop_probability,
         arguments.high_energy_crop_probability,
+        arguments.high_chroma_crop_probability,
         arguments.dark_crop_probability,
     )
     if any(value < 0.0 for value in crop_probabilities):
@@ -554,10 +614,30 @@ def _validate_arguments(arguments: argparse.Namespace) -> None:
         raise ValueError("at least one spatiotemporal component must be enabled")
     if arguments.ms_ssim_weight < 0.0 or arguments.vgg_weight < 0.0:
         raise ValueError("spatial component weights must be non-negative")
-    if not 0.0 <= arguments.masked_l1_weight <= 1.0:
-        raise ValueError("masked-l1-weight must be in [0,1]")
-    if arguments.spatial_loss != "paper" and arguments.masked_l1_weight > 0.0:
-        raise ValueError("masked-l1-weight is only valid with --spatial-loss paper")
+    if min(
+        arguments.masked_l1_weight,
+        arguments.masked_chroma_weight,
+        arguments.masked_chroma_direction_weight,
+    ) < 0.0:
+        raise ValueError("masked auxiliary weights must be non-negative")
+    if arguments.target_chroma_gain < 0.0:
+        raise ValueError("target-chroma-gain must be non-negative")
+    if (
+        arguments.masked_l1_weight
+        + arguments.masked_chroma_weight
+        + arguments.masked_chroma_direction_weight
+        > 1.0
+    ):
+        raise ValueError("masked auxiliary weights must sum to at most one")
+    if (
+        arguments.spatial_loss != "paper"
+        and (
+            arguments.masked_l1_weight > 0.0
+            or arguments.masked_chroma_weight > 0.0
+            or arguments.masked_chroma_direction_weight > 0.0
+        )
+    ):
+        raise ValueError("masked auxiliary weights require --spatial-loss paper")
     if arguments.spatial_loss == "paper" and arguments.ms_ssim_weight == 0.0 and arguments.vgg_weight == 0.0:
         raise ValueError("at least one paper spatial component must be enabled")
     if arguments.temporal_epsilon <= 0.0:
@@ -611,7 +691,10 @@ def main() -> None:
         crop_sampling=arguments.crop_sampling,
         mask_crop_probability=arguments.mask_crop_probability,
         high_energy_crop_probability=arguments.high_energy_crop_probability,
+        high_chroma_crop_probability=arguments.high_chroma_crop_probability,
         dark_crop_probability=arguments.dark_crop_probability,
+        deployment_scale_probability=arguments.deployment_scale_probability,
+        deployment_scale_factor=arguments.deployment_scale_factor,
         seed=arguments.seed,
         random_crop_each_access=True,
     )
@@ -628,6 +711,8 @@ def main() -> None:
             clip_stride=arguments.clip_stride,
             crop_size=arguments.crop_size,
             minimum_mask_fraction=arguments.minimum_mask_fraction,
+            deployment_scale_probability=arguments.deployment_scale_probability,
+            deployment_scale_factor=arguments.deployment_scale_factor,
             seed=arguments.seed + 1,
             random_crop_each_access=False,
         )
@@ -711,10 +796,48 @@ def main() -> None:
             )
         model.load_state_dict(checkpoint["model_state_dict"])
         optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
+        # Command-line fine-tuning settings should not be silently replaced by
+        # the optimizer hyperparameters serialized in the old checkpoint.
+        for parameter_group in optimizer.param_groups:
+            parameter_group["lr"] = arguments.learning_rate
+            parameter_group["weight_decay"] = arguments.weight_decay
         scaler.load_state_dict(checkpoint.get("scaler_state_dict", {}))
         start_epoch = int(checkpoint["epoch"]) + 1
         global_step = int(checkpoint.get("global_step", 0))
         best_validation_loss = float(checkpoint.get("best_validation_loss", float("inf")))
+        previous_arguments = checkpoint.get("arguments", {})
+        validation_contract_defaults = {
+            "crop_size": 256,
+            "deployment_scale_probability": 0.0,
+            "deployment_scale_factor": 4,
+            "spatial_loss": "paper",
+            "ms_ssim_weight": 0.9,
+            "vgg_weight": 0.1,
+            "masked_l1_weight": 0.0,
+            "masked_chroma_weight": 0.0,
+            "masked_chroma_direction_weight": 0.0,
+            "target_chroma_gain": 0.0,
+            "spatial_weight": 0.9,
+            "temporal_weight": 0.1,
+            "temporal_epsilon": 1e-3,
+        }
+        changed_validation_contract = []
+        for name, default in validation_contract_defaults.items():
+            previous_value = previous_arguments.get(name, default)
+            current_value = getattr(arguments, name)
+            if previous_value != current_value:
+                changed_validation_contract.append(
+                    f"{name}: {previous_value!r} -> {current_value!r}"
+                )
+        if changed_validation_contract:
+            # The old best score is not comparable under a different loss or
+            # validation sampling distribution.  Reset it so fine-tuning can
+            # always emit a meaningful best checkpoint.
+            best_validation_loss = float("inf")
+            print(
+                "Resume validation contract changed; resetting best score: "
+                + ", ".join(changed_validation_contract)
+            )
         random.setstate(checkpoint["python_random_state"])
         np.random.set_state(checkpoint["numpy_random_state"])
         torch.set_rng_state(checkpoint["torch_random_state"].cpu())
@@ -830,7 +953,8 @@ def main() -> None:
         )
         print(
             f"  sampled groups={train_metrics['sampled_groups']}, "
-            f"crops={train_metrics['sampled_crop_categories']}"
+            f"crops={train_metrics['sampled_crop_categories']}, "
+            f"deployment={train_metrics['sampled_deployment_scales']}"
         )
         print(f"  sampled paths={train_metrics['sampled_paths']}")
 

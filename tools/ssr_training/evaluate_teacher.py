@@ -1,4 +1,4 @@
-"""Evaluate a recurrent neural SSR teacher on held-out sequences."""
+"""Evaluate a recurrent neural SSR Teacher or Student on held-out sequences."""
 
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ try:
         TemporalSmapeLoss,
         masked_l1_loss,
     )
-    from .model import create_teacher_unet
+    from .model import create_student_unet, create_teacher_unet
     from .train_sequence_overfit import _save_frame_preview, _unroll_sequence
 except ImportError:
     from dataset import (  # type: ignore[no-redef]
@@ -39,7 +39,7 @@ except ImportError:
         TemporalSmapeLoss,
         masked_l1_loss,
     )
-    from model import create_teacher_unet  # type: ignore[no-redef]
+    from model import create_student_unet, create_teacher_unet  # type: ignore[no-redef]
     from train_sequence_overfit import (  # type: ignore[no-redef]
         _save_frame_preview,
         _unroll_sequence,
@@ -54,7 +54,16 @@ METRIC_NAMES = (
     "vgg_loss",
     "prediction_masked_l1",
     "raw_ssr_masked_l1",
+    "prediction_masked_luminance",
     "target_masked_luminance",
+    "prediction_masked_chroma",
+    "target_masked_chroma",
+    "prediction_target_hue_cosine",
+    "raw_target_hue_cosine",
+    "raw_supported_target_hue_cosine",
+    "raw_color_evidence_fraction",
+    "prediction_hue_concentration",
+    "target_hue_concentration",
     "mask_fraction",
     "evaluation_ms_per_clip",
     "evaluation_ms_per_frame",
@@ -119,6 +128,20 @@ def _add_improvement(metrics: dict[str, float]) -> dict[str, float]:
     metrics["masked_l1_improvement_ratio"] = (
         1.0 - prediction_l1 / raw_l1 if raw_l1 > 1e-8 else 0.0
     )
+    if "target_masked_luminance" in metrics:
+        target_luminance = metrics["target_masked_luminance"]
+        metrics["luminance_retention_ratio"] = (
+            metrics["prediction_masked_luminance"] / target_luminance
+            if target_luminance > 1e-8
+            else 0.0
+        )
+    if "target_masked_chroma" in metrics:
+        target_chroma = metrics["target_masked_chroma"]
+        metrics["chroma_retention_ratio"] = (
+            metrics["prediction_masked_chroma"] / target_chroma
+            if target_chroma > 1e-8
+            else 0.0
+        )
     return metrics
 
 
@@ -126,7 +149,16 @@ def _mean_l1_metrics(records: list[dict[str, Any]]) -> dict[str, float]:
     names = (
         "prediction_masked_l1",
         "raw_ssr_masked_l1",
+        "prediction_masked_luminance",
         "target_masked_luminance",
+        "prediction_masked_chroma",
+        "target_masked_chroma",
+        "prediction_target_hue_cosine",
+        "raw_target_hue_cosine",
+        "raw_supported_target_hue_cosine",
+        "raw_color_evidence_fraction",
+        "prediction_hue_concentration",
+        "target_hue_concentration",
     )
     metrics = {
         name: (
@@ -156,6 +188,98 @@ def _frame_position_bucket(frame_index: int, frame_count: int) -> str:
     if frame_index >= max(1, frame_count - 2):
         return "late"
     return "middle"
+
+
+def _frame_hue_metrics(
+    prediction: torch.Tensor,
+    target: torch.Tensor,
+    raw: torch.Tensor,
+    scalar_mask: torch.Tensor,
+    *,
+    minimum_target_chroma: float = 0.01,
+    epsilon: float = 1e-4,
+) -> dict[str, list[float]]:
+    """Measure hue correctness separately from chroma magnitude."""
+
+    def opponent(value: torch.Tensor) -> torch.Tensor:
+        red, green, blue = value.unbind(dim=1)
+        return torch.stack(
+            (
+                0.5 * (red - blue),
+                0.5 * green - 0.25 * (red + blue),
+            ),
+            dim=1,
+        )
+
+    target_chroma = opponent(target)
+    prediction_chroma = opponent(prediction)
+    raw_chroma = opponent(raw)
+    target_magnitude = target_chroma.square().sum(dim=1).sqrt()
+    raw_magnitude = raw_chroma.square().sum(dim=1).sqrt()
+
+    def unit(value: torch.Tensor) -> torch.Tensor:
+        magnitude = value.square().sum(dim=1, keepdim=True).sqrt()
+        return value / magnitude.clamp_min(epsilon)
+
+    target_unit = unit(target_chroma)
+    prediction_unit = unit(prediction_chroma)
+    raw_unit = unit(raw_chroma)
+    weight = (
+        scalar_mask
+        * (target_magnitude >= minimum_target_chroma).to(scalar_mask.dtype)
+        * target_magnitude
+    )
+
+    result = {
+        "prediction_target_hue_cosine": [],
+        "raw_target_hue_cosine": [],
+        "raw_supported_target_hue_cosine": [],
+        "raw_color_evidence_fraction": [],
+        "prediction_hue_concentration": [],
+        "target_hue_concentration": [],
+    }
+    for index in range(prediction.shape[0]):
+        denominator = weight[index].sum().clamp_min(epsilon)
+        prediction_cosine = (
+            (prediction_unit[index] * target_unit[index]).sum(dim=0)
+            * weight[index]
+        ).sum() / denominator
+        raw_cosine = (
+            (raw_unit[index] * target_unit[index]).sum(dim=0)
+            * weight[index]
+        ).sum() / denominator
+        raw_support = (raw_magnitude[index] >= minimum_target_chroma).to(
+            weight.dtype
+        )
+        supported_weight = weight[index] * raw_support
+        supported_denominator = supported_weight.sum().clamp_min(epsilon)
+        supported_raw_cosine = (
+            (raw_unit[index] * target_unit[index]).sum(dim=0)
+            * supported_weight
+        ).sum() / supported_denominator
+        prediction_mean_direction = (
+            prediction_unit[index] * weight[index].unsqueeze(0)
+        ).sum(dim=(1, 2)) / denominator
+        target_mean_direction = (
+            target_unit[index] * weight[index].unsqueeze(0)
+        ).sum(dim=(1, 2)) / denominator
+        result["prediction_target_hue_cosine"].append(
+            float(prediction_cosine.item())
+        )
+        result["raw_target_hue_cosine"].append(float(raw_cosine.item()))
+        result["raw_supported_target_hue_cosine"].append(
+            float(supported_raw_cosine.item())
+        )
+        result["raw_color_evidence_fraction"].append(
+            float((supported_weight.sum() / denominator).item())
+        )
+        result["prediction_hue_concentration"].append(
+            float(prediction_mean_direction.norm().item())
+        )
+        result["target_hue_concentration"].append(
+            float(target_mean_direction.norm().item())
+        )
+    return result
 
 
 def _target_luminance_bucket(
@@ -219,6 +343,19 @@ def _create_spatial_loss(
         masked_l1_weight=float(
             _checkpoint_argument(checkpoint, "masked_l1_weight", 0.0)
         ),
+        masked_chroma_weight=float(
+            _checkpoint_argument(checkpoint, "masked_chroma_weight", 0.0)
+        ),
+        masked_chroma_direction_weight=float(
+            _checkpoint_argument(
+                checkpoint,
+                "masked_chroma_direction_weight",
+                0.0,
+            )
+        ),
+        target_chroma_gain=float(
+            _checkpoint_argument(checkpoint, "target_chroma_gain", 0.0)
+        ),
         vgg_weights_path=vgg_weights,
         vgg_download_directory=vgg_download_directory,
     ).to(device)
@@ -248,7 +385,7 @@ def _save_previews(
 
 def parse_arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Evaluate a trained dual-stream SSR teacher"
+        description="Evaluate a trained recurrent SSR Teacher or Student"
     )
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("dataset_root", type=Path)
@@ -256,6 +393,18 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--clip-length", type=int, default=None)
     parser.add_argument("--clip-stride", type=int, default=None)
     parser.add_argument("--crop-size", type=int, default=None)
+    parser.add_argument(
+        "--deployment-scale-probability",
+        type=float,
+        default=None,
+        help="Override checkpoint deployment-scale sampling probability",
+    )
+    parser.add_argument(
+        "--deployment-scale-factor",
+        type=int,
+        default=None,
+        help="Override checkpoint deployment source-crop scale",
+    )
     parser.add_argument("--minimum-mask-fraction", type=float, default=None)
     parser.add_argument(
         "--spatial-loss",
@@ -315,6 +464,16 @@ def _validate_arguments(arguments: argparse.Namespace) -> None:
         value = getattr(arguments, name)
         if value is not None and value <= 0:
             raise ValueError(f"{name.replace('_', '-')} must be positive")
+    if (
+        arguments.deployment_scale_probability is not None
+        and not 0.0 <= arguments.deployment_scale_probability <= 1.0
+    ):
+        raise ValueError("deployment-scale-probability must be in [0,1]")
+    if (
+        arguments.deployment_scale_factor is not None
+        and arguments.deployment_scale_factor < 1
+    ):
+        raise ValueError("deployment-scale-factor must be at least one")
     if arguments.preview_clips < 0 or arguments.maximum_clips < 0:
         raise ValueError("preview-clips and maximum-clips must be non-negative")
     if arguments.preview_frame_stride <= 0:
@@ -346,9 +505,12 @@ def main() -> None:
     device = _select_device(arguments.device)
     checkpoint_path = arguments.checkpoint.resolve()
     dataset_root = arguments.dataset_root.resolve()
-    checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
-    if checkpoint.get("model") != "teacher":
-        raise ValueError(f"Checkpoint is not a teacher model: {checkpoint_path}")
+    # Resumable checkpoints also contain optimizer state, which evaluation does
+    # not need on the GPU.
+    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    model_kind = str(checkpoint.get("model", ""))
+    if model_kind not in ("teacher", "student"):
+        raise ValueError(f"Checkpoint is not a Teacher or Student: {checkpoint_path}")
     if tuple(checkpoint.get("input_channel_names", ())) != INPUT_CHANNEL_NAMES:
         raise ValueError("Checkpoint input channels do not match the current dataset")
 
@@ -360,6 +522,18 @@ def main() -> None:
     )
     crop_size = arguments.crop_size or int(
         _checkpoint_argument(checkpoint, "crop_size", 256)
+    )
+    deployment_scale_probability = (
+        arguments.deployment_scale_probability
+        if arguments.deployment_scale_probability is not None
+        else float(
+            _checkpoint_argument(checkpoint, "deployment_scale_probability", 0.0)
+        )
+    )
+    deployment_scale_factor = (
+        arguments.deployment_scale_factor
+        if arguments.deployment_scale_factor is not None
+        else int(_checkpoint_argument(checkpoint, "deployment_scale_factor", 4))
     )
     minimum_mask_fraction = (
         arguments.minimum_mask_fraction
@@ -413,6 +587,8 @@ def main() -> None:
         clip_stride=clip_stride,
         crop_size=crop_size,
         minimum_mask_fraction=minimum_mask_fraction,
+        deployment_scale_probability=deployment_scale_probability,
+        deployment_scale_factor=deployment_scale_factor,
         seed=seed,
         random_crop_each_access=False,
     )
@@ -425,10 +601,15 @@ def main() -> None:
         )
 
     output_mode = str(_checkpoint_argument(checkpoint, "output_mode", "direct"))
-    model = create_teacher_unet(
-        int(checkpoint["base_channels"]),
-        output_mode=output_mode,
-    ).to(device)
+    if model_kind == "teacher":
+        model = create_teacher_unet(
+            int(checkpoint["base_channels"]),
+            output_mode=output_mode,
+        ).to(device)
+    else:
+        if output_mode != "direct":
+            raise ValueError("Student checkpoints currently require direct output mode")
+        model = create_student_unet(int(checkpoint["base_channels"])).to(device)
     model.load_state_dict(checkpoint["model_state_dict"])
     model.eval()
     spatial_loss = _create_spatial_loss(
@@ -448,8 +629,9 @@ def main() -> None:
     overlaps = sorted(checkpoint_train_sequences & evaluation_sequences)
 
     print(
-        f"Teacher evaluation: device={device}, amp={amp_enabled}, "
-        f"sequences={len(sequences)}, clips={clip_count}, crop={crop_size}"
+        f"{model_kind.title()} evaluation: device={device}, amp={amp_enabled}, "
+        f"sequences={len(sequences)}, clips={clip_count}, crop={crop_size}, "
+        f"deployment_scale={deployment_scale_probability:.0%}x{deployment_scale_factor}"
     )
     if overlaps:
         print(
@@ -525,7 +707,33 @@ def main() -> None:
                     + target_float[:, 1] * 0.7152
                     + target_float[:, 2] * 0.0722
                 )
+                prediction_luminance = (
+                    prediction_sequence[:, 0] * 0.2126
+                    + prediction_sequence[:, 1] * 0.7152
+                    + prediction_sequence[:, 2] * 0.0722
+                )
+                target_chroma = torch.std(
+                    target_float,
+                    dim=1,
+                    unbiased=False,
+                )
+                prediction_chroma = torch.std(
+                    prediction_sequence,
+                    dim=1,
+                    unbiased=False,
+                )
                 scalar_mask = mask_float[:, 0]
+                def frame_masked_means(value: torch.Tensor) -> list[float]:
+                    return [
+                        float(
+                            (
+                                (value[index] * scalar_mask[index]).sum()
+                                / scalar_mask[index].sum().clamp_min(1.0)
+                            ).item()
+                        )
+                        for index in range(prediction_sequence.shape[0])
+                    ]
+
                 frame_target_luminance = [
                     float(
                         (
@@ -535,6 +743,17 @@ def main() -> None:
                     )
                     for index in range(prediction_sequence.shape[0])
                 ]
+                frame_prediction_luminance = frame_masked_means(
+                    prediction_luminance
+                )
+                frame_target_chroma = frame_masked_means(target_chroma)
+                frame_prediction_chroma = frame_masked_means(prediction_chroma)
+                frame_hue = _frame_hue_metrics(
+                    prediction_sequence,
+                    target_float,
+                    raw_sequence,
+                    scalar_mask,
+                )
                 prediction_l1 = sum(frame_prediction_l1) / len(frame_prediction_l1)
                 raw_l1 = float(
                     masked_l1_loss(
@@ -552,6 +771,21 @@ def main() -> None:
                 average_target_luminance = (
                     sum(frame_target_luminance) / len(frame_target_luminance)
                 )
+                average_prediction_luminance = (
+                    sum(frame_prediction_luminance)
+                    / len(frame_prediction_luminance)
+                )
+                average_target_chroma = (
+                    sum(frame_target_chroma) / len(frame_target_chroma)
+                )
+                average_prediction_chroma = (
+                    sum(frame_prediction_chroma)
+                    / len(frame_prediction_chroma)
+                )
+                average_hue = {
+                    name: sum(values) / len(values)
+                    for name, values in frame_hue.items()
+                }
                 luminance_bucket = _target_luminance_bucket(
                     average_target_luminance,
                     arguments.dark_luminance_threshold,
@@ -571,7 +805,11 @@ def main() -> None:
                     "vgg_loss": float(vgg.item()),
                     "prediction_masked_l1": prediction_l1,
                     "raw_ssr_masked_l1": raw_l1,
+                    "prediction_masked_luminance": average_prediction_luminance,
                     "target_masked_luminance": average_target_luminance,
+                    "prediction_masked_chroma": average_prediction_chroma,
+                    "target_masked_chroma": average_target_chroma,
+                    **average_hue,
                     "target_luminance_bucket": luminance_bucket,
                     "mask_fraction": float(mask_float.mean().item()),
                     "evaluation_ms_per_clip": elapsed_ms,
@@ -579,6 +817,13 @@ def main() -> None:
                     "frame_prediction_masked_l1": frame_prediction_l1,
                     "frame_raw_ssr_masked_l1": frame_raw_l1,
                     "frame_target_masked_luminance": frame_target_luminance,
+                    "frame_prediction_masked_luminance": frame_prediction_luminance,
+                    "frame_prediction_masked_chroma": frame_prediction_chroma,
+                    "frame_target_masked_chroma": frame_target_chroma,
+                    **{
+                        f"frame_{name}": values
+                        for name, values in frame_hue.items()
+                    },
                 }
                 _add_improvement(record)
                 clip_records.append(record)
@@ -599,7 +844,14 @@ def main() -> None:
                             ),
                             "prediction_masked_l1": frame_prediction_l1[frame_index],
                             "raw_ssr_masked_l1": frame_raw_l1[frame_index],
+                            "prediction_masked_luminance": frame_prediction_luminance[frame_index],
                             "target_masked_luminance": frame_target_luminance[frame_index],
+                            "prediction_masked_chroma": frame_prediction_chroma[frame_index],
+                            "target_masked_chroma": frame_target_chroma[frame_index],
+                            **{
+                                name: values[frame_index]
+                                for name, values in frame_hue.items()
+                            },
                         }
                     )
                 clips_stream.write(json.dumps(record, ensure_ascii=False) + "\n")
@@ -687,6 +939,7 @@ def main() -> None:
         key=lambda value: value["metrics"]["masked_l1_improvement"],
     )[:10]
     summary = {
+        "model": model_kind,
         "checkpoint": str(checkpoint_path),
         "checkpoint_epoch": int(checkpoint.get("epoch", -1)),
         "checkpoint_best_validation_loss": float(
@@ -704,6 +957,8 @@ def main() -> None:
             "clip_length": clip_length,
             "clip_stride": clip_stride,
             "crop_size": crop_size,
+            "deployment_scale_probability": deployment_scale_probability,
+            "deployment_scale_factor": deployment_scale_factor,
             "minimum_mask_fraction": minimum_mask_fraction,
             "seed": seed,
             "spatial_loss": spatial_loss_name,
@@ -713,6 +968,19 @@ def main() -> None:
             "output_mode": output_mode,
             "masked_l1_weight": float(
                 _checkpoint_argument(checkpoint, "masked_l1_weight", 0.0)
+            ),
+            "masked_chroma_weight": float(
+                _checkpoint_argument(checkpoint, "masked_chroma_weight", 0.0)
+            ),
+            "masked_chroma_direction_weight": float(
+                _checkpoint_argument(
+                    checkpoint,
+                    "masked_chroma_direction_weight",
+                    0.0,
+                )
+            ),
+            "target_chroma_gain": float(
+                _checkpoint_argument(checkpoint, "target_chroma_gain", 0.0)
             ),
             "dark_luminance_threshold": arguments.dark_luminance_threshold,
             "bright_luminance_threshold": arguments.bright_luminance_threshold,
@@ -736,7 +1004,14 @@ def main() -> None:
         "Evaluation complete: "
         f"prediction_l1={overall_metrics['prediction_masked_l1']:.6f}, "
         f"raw_l1={overall_metrics['raw_ssr_masked_l1']:.6f}, "
-        f"improvement={overall_metrics['masked_l1_improvement_ratio']:.2%}; "
+        f"improvement={overall_metrics['masked_l1_improvement_ratio']:.2%}, "
+        f"luminance_retention={overall_metrics['luminance_retention_ratio']:.2%}, "
+        f"chroma_retention={overall_metrics['chroma_retention_ratio']:.2%}, "
+        f"hue_cosine={overall_metrics['prediction_target_hue_cosine']:.3f}, "
+        f"raw_hue_cosine={overall_metrics['raw_target_hue_cosine']:.3f}, "
+        f"raw_supported_hue={overall_metrics['raw_supported_target_hue_cosine']:.3f}, "
+        f"raw_color_coverage={overall_metrics['raw_color_evidence_fraction']:.1%}, "
+        f"hue_concentration={overall_metrics['prediction_hue_concentration']:.3f}; "
         f"outputs={output_directory}"
     )
     target_bucket_counts = ", ".join(

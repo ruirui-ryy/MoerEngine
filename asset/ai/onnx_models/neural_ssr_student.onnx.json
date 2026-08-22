@@ -1,0 +1,103 @@
+{
+  "contract": "moer_neural_ssr_student_onnx_v1",
+  "model": "student",
+  "checkpoint": {
+    "path": "D:\\Datasets\\MoerSSR\\models\\student_v2_base16_kd\\student_best.pt",
+    "sha256": "1fff4415cdfc3fd9c598aa92fe8913d95f9a1bd9b33b91c8603cb7323221cd53",
+    "epoch": 192,
+    "global_step": 18432,
+    "best_validation_loss": 0.387820849660784
+  },
+  "network": {
+    "base_channels": 16,
+    "feature_channels": [
+      16,
+      32,
+      64,
+      96,
+      128
+    ],
+    "parameter_count": 1689331,
+    "output_mode": "direct",
+    "distillation_alignment_included": false
+  },
+  "onnx": {
+    "path": "D:\\Project\\MoerEngine\\asset\\ai\\onnx_models\\neural_ssr_student.onnx",
+    "sha256": "f6fa445be47f5c440bfbf64eaecddd3b2b6799f12280b1d54f7a289e1d17ded0",
+    "opset": 17,
+    "torch_version": "2.7.1+cu128",
+    "fixed_spatial_shape": true
+  },
+  "input": {
+    "name": "ssr_features",
+    "dtype": "float32",
+    "layout": "NCHW",
+    "shape": [
+      1,
+      15,
+      270,
+      480
+    ],
+    "channel_names": [
+      "noisy_ssr_r",
+      "noisy_ssr_g",
+      "noisy_ssr_b",
+      "lobe_major_radius",
+      "lobe_minor_radius",
+      "lobe_major_direction_x",
+      "lobe_major_direction_y",
+      "edge_factor",
+      "normalized_hit_distance",
+      "glossy_history_r",
+      "glossy_history_g",
+      "glossy_history_b",
+      "geometry_history_r",
+      "geometry_history_g",
+      "geometry_history_b"
+    ],
+    "radiance_encoding": "reinhard_ldr_x_over_one_plus_x",
+    "lobe_direction_range": [
+      -1.0,
+      1.0
+    ],
+    "other_auxiliary_range": [
+      0.0,
+      1.0
+    ],
+    "history_contract": "glossy and geometry histories are externally warped previous Student predictions in Reinhard LDR"
+  },
+  "output": {
+    "name": "ssr_prediction",
+    "dtype": "float32",
+    "layout": "NCHW",
+    "shape": [
+      1,
+      3,
+      270,
+      480
+    ],
+    "encoding": "reinhard_ldr",
+    "range": [
+      0.0,
+      1.0
+    ],
+    "hdr_decode": "ldr / max(1 - ldr, epsilon)"
+  },
+  "numerical_validation": {
+    "backend": "onnxruntime",
+    "providers": [
+      "CPUExecutionProvider"
+    ],
+    "absolute_tolerance": 0.0006,
+    "cases": {
+      "zero": {
+        "maximum_absolute_error": 0.0005385726690292358,
+        "mean_absolute_error": 2.2412875750887906e-06
+      },
+      "representative_random": {
+        "maximum_absolute_error": 1.3172626495361328e-05,
+        "mean_absolute_error": 1.525689441450595e-07
+      }
+    }
+  }
+}

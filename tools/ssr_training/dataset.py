@@ -750,15 +750,15 @@ def _choose_sequence_crop_origin(
         for mask in ground_truth_masks
     ]
     nonempty_indices = [indices for indices in reflective_indices if indices.size]
-    if sampling_category not in ("mask", "high_energy", "dark"):
+    if sampling_category not in ("mask", "high_energy", "high_chroma", "dark"):
         raise ValueError(f"Unsupported crop sampling category {sampling_category!r}")
 
     best_origin: tuple[int, int] | None = None
     fallback_origin: tuple[int, int] | None = None
     best_fraction = -1.0
-    best_energy = (
+    best_score = (
         -float("inf")
-        if sampling_category == "high_energy"
+        if sampling_category in ("high_energy", "high_chroma")
         else float("inf")
     )
     for _ in range(max(attempts, 1)):
@@ -781,6 +781,7 @@ def _choose_sequence_crop_origin(
         top, left = candidate
         mask_count = 0
         target_energy = 0.0
+        target_chroma = 0.0
         for ground_truth, should_tone_map in zip(
             ground_truth_maps,
             tone_map_targets,
@@ -806,6 +807,12 @@ def _choose_sequence_crop_origin(
                 + rgb[..., 2] * 0.0722
             )
             target_energy += float(luminance[region_mask].sum())
+            co = 0.5 * (rgb[..., 0] - rgb[..., 2])
+            cg = 0.5 * rgb[..., 1] - 0.25 * (
+                rgb[..., 0] + rgb[..., 2]
+            )
+            chroma_magnitude = np.sqrt(co * co + cg * cg)
+            target_chroma += float(chroma_magnitude[region_mask].sum())
 
         total_pixels = len(ground_truth_masks) * crop_height * crop_width
         average_fraction = mask_count / max(total_pixels, 1)
@@ -820,14 +827,16 @@ def _choose_sequence_crop_origin(
         if average_fraction < minimum_mask_fraction:
             continue
 
-        average_energy = target_energy / max(mask_count, 1)
-        is_better_energy = (
-            average_energy > best_energy
-            if sampling_category == "high_energy"
-            else average_energy < best_energy
+        average_score = (
+            target_chroma if sampling_category == "high_chroma" else target_energy
+        ) / max(mask_count, 1)
+        is_better_score = (
+            average_score > best_score
+            if sampling_category in ("high_energy", "high_chroma")
+            else average_score < best_score
         )
-        if is_better_energy:
-            best_energy = average_energy
+        if is_better_score:
+            best_score = average_score
             best_origin = candidate
 
     if best_origin is None:
@@ -1103,7 +1112,10 @@ class SsrSequenceDataset(TorchDataset):
         crop_sampling: str = "mask",
         mask_crop_probability: float = 0.6,
         high_energy_crop_probability: float = 0.3,
+        high_chroma_crop_probability: float = 0.0,
         dark_crop_probability: float = 0.1,
+        deployment_scale_probability: float = 0.0,
+        deployment_scale_factor: int = 4,
         seed: int | None = None,
         random_crop_each_access: bool = True,
     ) -> None:
@@ -1119,10 +1131,19 @@ class SsrSequenceDataset(TorchDataset):
             raise ValueError(
                 "crop_sampling must be 'mask' or 'energy-stratified'"
             )
+        if not 0.0 <= deployment_scale_probability <= 1.0:
+            raise ValueError("deployment_scale_probability must be in [0,1]")
+        if deployment_scale_factor < 1:
+            raise ValueError("deployment_scale_factor must be at least one")
+        if deployment_scale_probability > 0.0 and crop_size is None:
+            raise ValueError(
+                "deployment-scale sampling requires a finite output crop_size"
+            )
         crop_probabilities = np.asarray(
             (
                 mask_crop_probability,
                 high_energy_crop_probability,
+                high_chroma_crop_probability,
                 dark_crop_probability,
             ),
             dtype=np.float64,
@@ -1167,6 +1188,8 @@ class SsrSequenceDataset(TorchDataset):
         self.crop_sampling_probabilities = (
             crop_probabilities / crop_probabilities.sum()
         )
+        self.deployment_scale_probability = float(deployment_scale_probability)
+        self.deployment_scale_factor = int(deployment_scale_factor)
         self.seed = seed
         self.random_crop_each_access = random_crop_each_access
         self._main_process_rng = np.random.default_rng(seed)
@@ -1208,21 +1231,36 @@ class SsrSequenceDataset(TorchDataset):
         if self.crop_sampling == "energy-stratified":
             crop_sampling_category = str(
                 rng.choice(
-                    ("mask", "high_energy", "dark"),
+                    ("mask", "high_energy", "high_chroma", "dark"),
                     p=self.crop_sampling_probabilities,
                 )
             )
+        deployment_scaled = (
+            self.deployment_scale_probability > 0.0
+            and self.deployment_scale_factor > 1
+            and bool(rng.random() < self.deployment_scale_probability)
+        )
+        source_crop_size = self.crop_size
+        if deployment_scaled:
+            if isinstance(self.crop_size, int):
+                source_crop_size = self.crop_size * self.deployment_scale_factor
+            else:
+                assert self.crop_size is not None
+                source_crop_size = (
+                    int(self.crop_size[0]) * self.deployment_scale_factor,
+                    int(self.crop_size[1]) * self.deployment_scale_factor,
+                )
         sequence = load_training_sequence(
             clip.frame_directories,
             sequence_directory=clip.sequence_directory,
-            crop_size=self.crop_size,
+            crop_size=source_crop_size,
             apply_reinhard=self.apply_reinhard,
             minimum_mask_fraction=self.minimum_mask_fraction,
             crop_attempts=self.crop_attempts,
             crop_sampling_category=crop_sampling_category,
             rng=rng,
         )
-        return {
+        sample = {
             "current": torch.from_numpy(sequence.current),
             "target": torch.from_numpy(sequence.target),
             "mask": torch.from_numpy(sequence.mask),
@@ -1238,6 +1276,9 @@ class SsrSequenceDataset(TorchDataset):
             "crop_origin": sequence.crop_origin,
             "crop_sampling_category": sequence.crop_sampling_category,
         }
+        if self.crop_size is not None:
+            sample = resize_sequence_sample_for_deployment(sample, self.crop_size)
+        return sample
 
 
 def build_recurrent_input(
@@ -1284,3 +1325,78 @@ def build_recurrent_input(
         align_corners=False,
     ) * geometry_valid
     return torch.cat((current, glossy_history, geometry_history), dim=1)
+
+
+def resize_sequence_sample_for_deployment(
+    sample: dict[str, Any],
+    output_size: int | tuple[int, int],
+) -> dict[str, Any]:
+    """Downsample a recurrent crop with the runtime's feature contract.
+
+    MoerEngine center-samples current features and reprojection fields when a
+    fixed-resolution network is smaller than the render target.  Supervised
+    radiance uses area filtering so the low-resolution target represents the
+    footprint reconstructed by the upscaled prediction.  Masks remain binary.
+    """
+
+    if torch is None:
+        raise RuntimeError("PyTorch is required to resize sequence samples")
+    import torch.nn.functional as functional
+
+    if isinstance(output_size, int):
+        selected_output_size = (output_size, output_size)
+    else:
+        selected_output_size = (int(output_size[0]), int(output_size[1]))
+    if selected_output_size[0] <= 0 or selected_output_size[1] <= 0:
+        raise ValueError(f"Output size must be positive, got {selected_output_size}")
+
+    source_size = tuple(int(value) for value in sample["current"].shape[-2:])
+    if source_size[0] < selected_output_size[0] or source_size[1] < selected_output_size[1]:
+        raise ValueError(
+            f"Deployment resize cannot enlarge {source_size} to {selected_output_size}"
+        )
+    if source_size == selected_output_size:
+        result = dict(sample)
+    else:
+        result = dict(sample)
+        result["current"] = functional.interpolate(
+            sample["current"],
+            size=selected_output_size,
+            mode="nearest",
+        ).contiguous()
+        result["target"] = functional.interpolate(
+            sample["target"],
+            size=selected_output_size,
+            mode="area",
+        ).contiguous()
+        result["mask"] = functional.interpolate(
+            sample["mask"],
+            size=selected_output_size,
+            mode="nearest",
+        ).contiguous()
+        for prefix in ("glossy", "geometry"):
+            valid = functional.interpolate(
+                sample[f"{prefix}_valid"],
+                size=selected_output_size,
+                mode="nearest",
+            ).contiguous()
+            grid = functional.interpolate(
+                sample[f"{prefix}_grid"].movedim(-1, 1),
+                size=selected_output_size,
+                mode="nearest",
+            ).movedim(1, -1).contiguous()
+            grid = torch.where(
+                valid.movedim(1, -1) > 0.5,
+                grid,
+                torch.full_like(grid, 2.0),
+            )
+            result[f"{prefix}_grid"] = grid
+            result[f"{prefix}_valid"] = valid
+
+    scale_y = source_size[0] / selected_output_size[0]
+    scale_x = source_size[1] / selected_output_size[1]
+    result["source_crop_size"] = source_size
+    result["output_crop_size"] = selected_output_size
+    result["deployment_scale_factor"] = float(min(scale_y, scale_x))
+    result["deployment_scaled"] = bool(source_size != selected_output_size)
+    return result

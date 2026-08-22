@@ -16,6 +16,16 @@ if (WITH_CUDA)
     message(STATUS "LibTorch_Dir = ${LIBTORCH_DIR}")
     message(STATUS "TensorRT_Dir = ${TENSORRT_DIR}")
 
+    # CUDA 12.x ships header-only NVTX3 under include/nvtx3 and no longer
+    # provides the legacy nvToolsExt library.  PyTorch 2.7's CMake package can
+    # fail to discover that layout and then request the removed
+    # CUDA::nvToolsExt target.  Seed its documented cache variable so Torch
+    # selects the NVTX3 path.
+    if (EXISTS "${CUDAToolkit_INCLUDE_DIRS}/nvtx3/nvToolsExt.h")
+        set(nvtx3_dir "${CUDAToolkit_INCLUDE_DIRS}" CACHE PATH
+            "Include root containing CUDA NVTX3 headers used by LibTorch" FORCE)
+    endif()
+
     # import libtorch
     find_package(Torch REQUIRED PATHS "${LIBTORCH_DIR}/share/cmake/Torch" QUIET)
 
@@ -86,7 +96,14 @@ if (TARGET CUDA::cudart AND TARGET LibTorch AND TARGET TensorRT)
     # 直接把当前文件夹作为include，这样开发的时候就不用把header和cu分开写了
     target_include_directories(${target_name} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
     target_include_directories(${target_name} PUBLIC ${CUDAToolkit_INCLUDE_DIRS})
-    target_link_libraries(${target_name} PUBLIC CUDA::cudart CUDA::cublas CUDA::cusolver LibTorch TensorRT)
+    # CUDA and TensorRT types are exposed by the public raster headers. LibTorch
+    # is used only by the CUDA implementation and must stay private: exporting
+    # it makes Torch's bundled pybind11 shadow the engine's pybind11 in unrelated
+    # consumers such as moer_scripting.
+    target_link_libraries(${target_name}
+        PUBLIC CUDA::cudart CUDA::cublas CUDA::cusolver TensorRT
+        PRIVATE LibTorch
+    )
     # Reference: https://github.com/microsoft/vcpkg/issues/30272#issuecomment-1817929528
     # Hack for the extra \EHsc that gets added on Windows to the nvcc compile line, which causes the error:
     # "nvcc fatal: A single input file is required for a non-link phase when an outputfile is specified..."

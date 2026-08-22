@@ -2928,9 +2928,19 @@ WaitEvent VkCommandQueue::Execute(CmdSubmit&& _submit) {
     double preprocess_time = 0.0;
     if (has_cmd) {
         vk_allocator.GetCmdList().Begin();
-        if (_submit.b_tick_profiling) {
+
+        // CUDA/Vulkan interop can flush the graphics command list in the
+        // middle of a rendered frame. Initialize (collect and reset) the
+        // rotating timestamp-query range before that first submission rather
+        // than waiting for the final TickProfiling submission. Otherwise the
+        // first profiled scope can collide with marks left in this range from
+        // an older in-flight frame.
+        if (!profiler_storage.IsFrameInitialized()) {
             profiler_storage.CollectProfiling(vk_allocator.GetCmdList().GetHandle());
             cached_profiler_entry = profiler_storage.GetProfilerEntry();
+            profiler_storage.MarkFrameInitialized();
+        }
+        if (_submit.b_tick_profiling) {
             profiler_storage.BeginProfilerSession(vk_allocator.GetCmdList(), "Graphics Exec");
             timer.Start();
         }

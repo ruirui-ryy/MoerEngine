@@ -326,6 +326,16 @@ struct RasterConfig {
     float         ssr_dataset_camera_pitch_degrees   = 3.0f;
     float         ssr_dataset_camera_fov_degrees     = 3.0f;
 
+    // Neural SSR runtime. These fields remain present in non-CUDA builds so
+    // UI/config code can report that the optional backend is unavailable.
+    bool          ssr_neural_enabled                 = false;
+    bool          ssr_neural_reload_requested        = false;
+    bool          ssr_neural_model_ready             = false;
+    bool          ssr_neural_history_valid           = false;
+    int           ssr_neural_model_width             = 0;
+    int           ssr_neural_model_height            = 0;
+    std::string   ssr_neural_status                   = "Neural SSR has not been initialized";
+
     // MARK: Bloom
     bool bloom_enabled = true;
 

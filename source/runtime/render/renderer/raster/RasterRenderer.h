@@ -26,6 +26,7 @@ class TonemappingPass;
 #if WITH_CUDA
 class CudaPass;
 class TensorRTPass;
+class NeuralSsrTensorRTPass;
 #endif
 
 /**
@@ -87,6 +88,7 @@ private:
 #if WITH_CUDA
     UniquePtr<CudaPass>     cuda_pass;
     UniquePtr<TensorRTPass> tensor_rt_pass;
+    UniquePtr<NeuralSsrTensorRTPass> neural_ssr_tensor_rt_pass;
 #endif
 
     // Other vars

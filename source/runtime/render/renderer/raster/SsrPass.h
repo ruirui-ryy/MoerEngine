@@ -201,7 +201,9 @@ public:
         RasterConfig&       ui_config,
         const Camera&       camera,
         TextureWithHandle   input_image,
-        uint                stochastic_seed
+        uint                stochastic_seed,
+        TextureWithHandle   external_recurrent_history,
+        bool                external_recurrent_history_valid
     ) {
         if (
             radiance_test_state_valid
@@ -285,7 +287,13 @@ public:
         ProcessRadianceDiagnostic(context, ui_config, camera, input_image, stochastic_seed);
         ProcessDebugAccumulation(context, ui_config);
         TextureWithHandle reused_radiance = ProcessRayReuse(context, ui_config, camera);
-        ProcessTemporalReprojection(context, ui_config, camera);
+        ProcessTemporalReprojection(
+            context,
+            ui_config,
+            camera,
+            external_recurrent_history,
+            external_recurrent_history_valid
+        );
         if (
             reused_radiance.tex != nullptr
             && ui_config.ssr_is_composite_enabled
@@ -650,7 +658,9 @@ private:
     void ProcessTemporalReprojection(
         RasterContext&      context,
         const RasterConfig& ui_config,
-        const Camera&       camera
+        const Camera&       camera,
+        TextureWithHandle   external_recurrent_history,
+        bool                external_recurrent_history_valid
     ) {
         TextureWithHandle history_read =
             history_write_index == 0
@@ -660,6 +670,10 @@ private:
             history_write_index == 0
             ? context.textures.ssr_history_radiance_0
             : context.textures.ssr_history_radiance_1;
+        const bool use_external_history = external_recurrent_history.tex != nullptr;
+        TextureWithHandle recurrent_history = use_external_history
+            ? external_recurrent_history
+            : history_read;
 
         temporal_matrix_data.clip2world =
             Transpose(camera.GetViewProjectionMatrixInv());
@@ -681,12 +695,15 @@ private:
             context.textures.ssr_hit_data.hdl;
         temporal_param.current_lobe_tex =
             context.textures.ssr_lobe.hdl;
-        temporal_param.history_radiance_tex = history_read.hdl;
+        temporal_param.history_radiance_tex = recurrent_history.hdl;
         temporal_param.depth_tex =
             context.textures.depth_linear_sampler.hdl;
         temporal_param.normal_tex = context.textures.normal.hdl;
-        last_temporal_output_valid =
-            temporal_history_valid && ui_config.ssr_is_ssr_enabled;
+        last_temporal_output_valid = ui_config.ssr_is_ssr_enabled && (
+            use_external_history
+                ? external_recurrent_history_valid
+                : temporal_history_valid
+        );
         temporal_param.history_valid =
             last_temporal_output_valid ? 1u : 0u;
 

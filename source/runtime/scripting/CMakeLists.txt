@@ -12,6 +12,17 @@ add_library(Moer::scripting ALIAS ${target_name})
 
 target_compile_definitions(${target_name} PRIVATE SCRIPTING_MODULE_SHARED_LIB)
 
+# The bundled Python runtime is a release build. In a clang-cl Debug build,
+# pybind11 temporarily removes _DEBUG while including Python.h; with some
+# MSVC STL/UCRT combinations this leaves the debug STL assertion path without
+# a declaration for _invalid_parameter. Use the STL's supported abort fallback
+# for this module only. It does not change container layout or Python's ABI.
+if (MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+    target_compile_definitions(${target_name} PRIVATE
+        _STL_CALL_ABORT_INSTEAD_OF_INVALID_PARAMETER
+    )
+endif()
+
 set_target_properties(${target_name} PROPERTIES FOLDER "runtime")
 
 target_include_directories(${target_name}

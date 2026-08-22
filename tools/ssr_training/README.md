@@ -218,6 +218,21 @@ publish exact dilation rates or the complete channel table. The defaults above
 are therefore recorded implementation choices. `create_teacher_unet()` uses a
 base width of 64 and contains about 39.9 million parameters.
 
+## Compact student model
+
+`StudentSsrUNet` follows the paper's deployment architecture: one shared
+15-channel encoder replaces the Teacher's two branches, while five levels,
+dilated encoder blocks, ASPP, U-Net skips, and recurrent output feedback are
+retained. `forward_with_features()` exposes its final decoder feature `Z_S`.
+The default base width is 16 (`16, 32, 64, 96, 128`), giving 1,689,331
+inference parameters versus 9,974,179 in the current base-32 Teacher. The paper
+does not publish its exact Student channel table, so this width is a recorded
+implementation choice rather than a claimed author configuration.
+
+`StudentFeatureAlignment` implements the learnable linear `T_align` as a
+per-pixel `1x1` convolution from `Z_S` channels to `Z_T` channels. It exists
+only during distillation and is not part of Student inference.
+
 ## Capture a continuous sequence
 
 In the editor's `Raster > SSR > Automatic Sequence Capture` section:
@@ -315,21 +330,72 @@ uses frozen official ImageNet VGG19 features from `relu1_2`, `relu2_2`,
 these commonly used layers are an explicit implementation choice. No
 `torchvision` installation is required.
 
-For controlled ablations, `train_teacher.py --masked-l1-weight W` blends an
-additional masked L1 term into the paper spatial objective:
+For controlled ablations, `train_teacher.py --masked-l1-weight Wrgb` and
+`--masked-chroma-weight Wc` blend RGB and opponent-chroma reconstruction into
+the paper spatial objective:
 
 ```text
-spatial = (1 - W) * paper_spatial + W * masked_L1
+Co = 0.5 * (R - B)
+Cg = 0.5 * G - 0.25 * (R + B)
+spatial = (1 - Wrgb - Wc) * paper_spatial
+        + Wrgb * masked_RGB_L1
+        + Wc * masked_L1(Co, Cg)
 ```
 
-The default is `W=0`, so published-loss behavior is unchanged. This option is
-only valid with `--spatial-loss paper`. `--output-mode residual` is a separate
+Equal RGB luminance changes produce zero opponent-chroma loss, so it directly
+penalizes hue/saturation collapse without asking the model to brighten the
+pixel. Both weights default to zero and must sum to at most one, so published-
+loss behavior is unchanged. These options are only valid with
+`--spatial-loss paper`. For color-focused fine-tuning,
+`--target-chroma-gain G` changes the chroma term's per-pixel weight to
+`1 + G * length(Co,Cg)` using the GT chroma and normalizes by the total weight.
+This emphasizes saturated reflections without changing the average loss scale;
+the default gain is zero.
+
+`--masked-chroma-direction-weight Whue` adds a target-chroma-weighted angular
+loss between predicted and GT `(Co,Cg)` vectors. Unlike chroma magnitude, this
+term distinguishes red from green/blue and explicitly penalizes a single
+dataset-average hue. Nearly neutral GT pixels are excluded because their hue is
+undefined. The smoothed vector norm remains finite when predicted chroma is
+exactly zero, including under AMP. `Wrgb + Wc + Whue` must not exceed one.
+
+Energy-stratified crop sampling also accepts
+`--high-chroma-crop-probability`. A high-chroma crop maximizes masked mean GT
+opponent-chroma magnitude, complementing high-energy crops that only maximize
+luminance. The default probability is zero for checkpoint compatibility. A
+conservative color fine-tune distribution is mask/high-energy/high-chroma/dark
+= `0.45/0.25/0.20/0.10`.
+
+`--output-mode residual` is a separate
 engineering experiment: its output head is initialized to zero and predicts a
 bounded correction to the current raw SSR RGB. The default `direct` mode keeps
 the paper-style sigmoid prediction. Checkpoints record both choices; resume
 rejects an output-mode mismatch, and the evaluator reconstructs the recorded
 mode automatically. Older checkpoints are treated as `direct` with no added
-masked L1.
+RGB or chroma loss.
+
+Teacher evaluation reports hue-specific diagnostics in addition to the older
+chroma magnitude retention: `prediction_target_hue_cosine` measures per-pixel
+hue direction agreement, `prediction_hue_concentration` detects collapse toward
+one hue, and `raw_color_evidence_fraction` / `raw_supported_target_hue_cosine`
+separate sparse input coverage from the correctness of available raw color.
+
+Recommended short color fine-tune from the current chroma Teacher:
+
+```powershell
+python tools/ssr_training/train_teacher.py `
+    D:\Datasets\MoerSSR\v2\pilot_train `
+    --validation-root D:\Datasets\MoerSSR\v2\pilot_validation `
+    --output-directory D:\Datasets\MoerSSR\models\teacher_v2_base32_chroma_focus `
+    --resume D:\Datasets\MoerSSR\models\teacher_v2_base32_chroma\teacher_best.pt `
+    --epochs 144 --base-channels 32 --clip-length 10 --crop-size 256 `
+    --deployment-scale-probability 0.5 --deployment-scale-factor 4 `
+    --mask-crop-probability 0.45 --high-energy-crop-probability 0.25 `
+    --high-chroma-crop-probability 0.20 --dark-crop-probability 0.10 `
+    --masked-l1-weight 0.05 --masked-chroma-weight 0.15 `
+    --target-chroma-gain 4 --learning-rate 1e-5 `
+    --num-workers 4 --amp --device cuda
+```
 
 ## Single-frame overfit
 
@@ -471,6 +537,15 @@ deterministic ordinary mask crop. The probabilities can be changed with
 `--dark-crop-probability`; use `--crop-sampling mask` for the original behavior.
 Every epoch records and prints the actual scene and crop-category counts.
 
+The deployment model sees a full scene reduced by four pixels per output
+pixel, while the original training crops see native-resolution texture detail.
+Use `--deployment-scale-probability 0.5 --deployment-scale-factor 4` to mix
+both distributions. A scaled sample first selects a `1024x1024` recurrent
+source region, then produces the normal `256x256` network tensors: current
+features, reprojection grids, masks, and validity use the runtime's nearest
+sampling contract, while GT radiance uses area filtering. The same fixed mix
+is used for validation, and epoch logs report native/scaled sample counts.
+
 The same augmentation is applied to every frame in a clip. Rotations and
 flips also transform the glossy-lobe direction vectors, both reprojection UV
 fields, and their validity masks, preserving recurrent sampling exactly.
@@ -514,9 +589,27 @@ leaving every other option and the random seed fixed:
 --output-mode residual
 ```
 
+For the observed failure where structure is reconstructed but color and
+energy collapse, use the conservative combined correction below. It is an
+explicit deployment ablation, not the unchanged paper baseline:
+
+```powershell
+--deployment-scale-probability 0.5 `
+--deployment-scale-factor 4 `
+--masked-l1-weight 0.05 `
+--masked-chroma-weight 0.10
+```
+
+When resuming with a changed loss or deployment-scale validation contract,
+the trainer automatically resets the incomparable old best score. The
+requested learning rate and weight decay also override values restored from
+the old optimizer checkpoint.
+
 Do not compare the checkpoint `best_validation_loss` across different loss
 mixtures. Run `evaluate_teacher.py` on the same held-out set and compare its
-common `prediction_masked_l1` and luminance/path buckets instead.
+common `prediction_masked_l1`, luminance/chroma retention, and luminance/path
+buckets instead. Force native and deployment distributions separately with
+`--deployment-scale-probability 0` and `1`, respectively.
 
 Defaults follow the published training setup where specified: 100 epochs,
 10-frame clips, `256x256` random crops, AdamW, and learning rate `1e-4`.
@@ -561,9 +654,56 @@ step, and random states used for shuffling, augmentation, and main-process
 crop selection. Use `--steps-per-epoch` and `--validation-steps` for quick
 pipeline checks; zero means consume the complete loader.
 
-## Teacher evaluation
+## Student distillation training
 
-Use `evaluate_teacher.py` to evaluate a checkpoint on a held-out dataset with
+`train_student.py` freezes a trained Teacher and trains the recurrent Student
+with both GT and the paper's image/hidden-feature knowledge distillation:
+
+```text
+L_gt = 0.9 * L_spatial(Student, GT) + 0.1 * L_temporal(Student, GT)
+L_kd = L_spatial(Student, Teacher) + feature_weight * masked_L2(T_align(Z_S), Z_T)
+L_total = gt_weight * L_gt + kd_weight * L_kd
+```
+
+The paper defines `L_kd` but does not state the relative weights when combining
+it with the GT spatiotemporal objective. The explicit defaults are therefore
+`gt_weight=1`, `kd_weight=1`, and `feature_weight=1`. The frozen Teacher sees
+the exact recurrent input assembled from the Student's previous prediction;
+this aligns both latent fields while training on the Student's inference-time
+history distribution.
+
+```powershell
+python tools/ssr_training/train_student.py `
+    D:\Datasets\MoerSSR\v2\pilot_train `
+    --teacher-checkpoint D:\Datasets\MoerSSR\models\teacher_v2_base32_paper\teacher_best.pt `
+    --validation-root D:\Datasets\MoerSSR\v2\pilot_validation `
+    --output-directory D:\Datasets\MoerSSR\models\student_v2_base16_kd `
+    --epochs 400 `
+    --base-channels 16 `
+    --batch-size 1 `
+    --num-workers 4 `
+    --amp `
+    --device cuda
+```
+
+The best checkpoint is selected by validation `L_gt`, not the KD training
+objective, so Student checkpoints remain comparable using the held-out GT.
+`student_latest.pt` restores Student, `T_align`, AdamW, AMP scaler, sampler,
+augmentation, and crop RNG state. Resume requires the same Teacher checkpoint.
+Set `--feature-weight 0` for output-only KD. Set `--kd-weight 0` for the direct
+Student ablation; this fast path skips all Teacher forward passes rather than
+computing discarded guidance.
+
+The paper objective does not include a per-channel reconstruction term, so
+`--masked-l1-weight` defaults to `0`. If a trained model preserves reflection
+structure but collapses RGB variation or radiance, use `0.05` as a controlled
+diagnostic/fine-tuning blend. This matches the Teacher option: the resulting
+spatial loss is `0.95 * L_paper + 0.05 * masked_L1`. Keep the zero-weight run
+as the paper baseline and report the L1-assisted run as an ablation.
+
+## Teacher and Student evaluation
+
+Use `evaluate_teacher.py` to evaluate either checkpoint type on a held-out dataset with
 the same deterministic crop, recurrent reprojection, loss configuration, and
 Reinhard-domain inputs used during training:
 
@@ -593,7 +733,87 @@ Reinhard-domain luminance thresholds are `0.05` and `0.20`; override them with
 different radiance distribution.
 
 In addition to the paper spatial and temporal losses, evaluation reports
-masked L1 for both the Teacher prediction and raw noisy SSR. The
+masked L1 for both the network prediction and raw noisy SSR. The
 `masked_l1_improvement_ratio` is positive only when the Teacher improves on
 the renderer input. Training-sequence overlap is detected and reported so a
 training-set score is not mistaken for independent validation performance.
+
+## Export the Student to ONNX
+
+`export_student_onnx.py` exports only the compact Student inference network.
+The distillation-only feature alignment layer and Teacher are deliberately
+excluded. The current MoerEngine TensorRT path allocates static buffers, so an
+export has one fixed inference resolution. The runtime can upscale a smaller
+model with the same aspect ratio:
+
+```powershell
+python tools/ssr_training/export_student_onnx.py `
+    D:\Datasets\MoerSSR\models\student_v2_base16_kd\student_best.pt `
+    target\ssr_deployment\student_1280x720.onnx `
+    --height 720 `
+    --width 1280 `
+    --device cuda
+```
+
+Install `onnx` and `onnxruntime` in the training environment before export.
+The exporter checks the ONNX graph and compares ONNX Runtime against PyTorch
+on zero and representative signed-lobe inputs. It fails when the maximum
+absolute error exceeds `5e-4`; the formal epoch-192 export measured `2.01e-4`
+maximum and `1.40e-6` mean error on the more sensitive zero-input case.
+`--skip-runtime-validation` exists only for
+environments where ONNX Runtime cannot be installed; such an artifact should
+not be used as the final deployment model.
+
+Alongside the model it writes `<model>.onnx.json`, recording checkpoint/model
+hashes, epoch, fixed tensor shapes, all 15 channel names, and the recurrent
+history and Reinhard contracts. The input is float32 `NCHW [1,15,H,W]`; the
+output is float32 `NCHW [1,3,H,W]` in Reinhard LDR. Runtime integration must
+warp the previous Student prediction into the two history triplets and decode
+the final contribution with `ldr / max(1 - ldr, epsilon)` before HDR composite.
+
+## Run the Student in MoerEngine
+
+The raster renderer's optional CUDA/TensorRT path now implements that runtime
+contract. Export a fixed-shape model at the render aspect ratio and place it
+at the fixed asset path. Quarter-resolution inference is the recommended first
+deployment point because it is closer to the 256-pixel training crops and to
+the paper's mobile-performance objective:
+
+```powershell
+python tools/ssr_training/export_student_onnx.py `
+    D:\Datasets\MoerSSR\models\student_v2_base16_kd\student_best.pt `
+    asset\ai\onnx_models\neural_ssr_student.onnx `
+    --height 270 `
+    --width 480 `
+    --device cpu `
+    --absolute-tolerance 0.0006
+```
+
+The example has the same 16:9 aspect ratio as the default `1920x1080` values
+in `MoerEngine.toml`. The runtime center-samples full-resolution features into
+the model and upscales its prediction before full-resolution reprojection and
+HDR composite. A model may not exceed the render size and its aspect ratio
+must be within 1%; otherwise the renderer falls back to raw SSR. Configure
+`EnableFeatures.cmake` with `WITH_CUDA ON` and matching CUDA, LibTorch, and
+TensorRT installations as described in `docs/BUILD.md`, then regenerate and
+build the engine. TensorRT compiles the ONNX model on first activation and
+caches the resulting engine under `asset/ai/tensorrt_cache`; this can take
+several minutes.
+
+In the editor, enable realtime SSR and then `Enable Neural SSR (TensorRT)`.
+The status line reports missing models, shape mismatches, initialization, or a
+valid recurrent history. `Reload Neural Model` discards both the TensorRT model
+and recurrent history. Neural inference is deliberately paused for sequence
+capture, one-frame dataset export, and radiance diagnostics, so existing raw
+1spp tensors and dataset contracts are unchanged. GT, SSR debug views, and the
+accumulated 1spp reference also retain display priority over the neural
+composite.
+
+The runtime packs FP16 NCHW channels in the same order as
+`INPUT_CHANNEL_NAMES`, Reinhard-encodes only current HDR radiance, and feeds
+the previous Reinhard-LDR Student prediction through the existing glossy and
+geometry reprojection paths. The final shader applies inverse Reinhard before
+adding the upscaled prediction to the pre-SSR HDR image. This first integration
+is FP16, NVIDIA-only, and intentionally uses a synchronous
+Vulkan/CUDA handoff for correctness; INT8, dynamic shapes, asynchronous
+overlap, learned upsampling, and mobile deployment remain future work.

@@ -18,15 +18,20 @@ from .dataset import (
     load_training_sequence,
     load_training_sample,
     reinhard,
+    resize_sequence_sample_for_deployment,
 )
 from .losses import (
     MaskedL1Loss,
     MaskedMsSsimLoss,
+    MaskedOpponentChromaLoss,
+    MaskedOpponentChromaDirectionLoss,
     MaskedVggPerceptualLoss,
     PaperSpatialLoss,
     TemporalSmapeLoss,
     masked_l1_loss,
     masked_ms_ssim_loss,
+    masked_opponent_chroma_loss,
+    masked_opponent_chroma_direction_loss,
     temporal_smape_loss,
 )
 from .model import (
@@ -44,6 +49,8 @@ __all__ = [
     "INPUT_CHANNEL_NAMES",
     "MaskedL1Loss",
     "MaskedMsSsimLoss",
+    "MaskedOpponentChromaLoss",
+    "MaskedOpponentChromaDirectionLoss",
     "MaskedVggPerceptualLoss",
     "PaperSpatialLoss",
     "SsrFrameDataset",
@@ -66,6 +73,9 @@ __all__ = [
     "load_training_sample",
     "masked_l1_loss",
     "masked_ms_ssim_loss",
+    "masked_opponent_chroma_loss",
+    "masked_opponent_chroma_direction_loss",
     "reinhard",
+    "resize_sequence_sample_for_deployment",
     "temporal_smape_loss",
 ]

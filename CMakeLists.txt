@@ -3,6 +3,15 @@ cmake_minimum_required(VERSION 3.26.0)
 # 加载用户配置
 include("${CMAKE_SOURCE_DIR}/tools/cmake/load_config.cmake")
 
+# CMake 4.x may initialize this to ProgramDatabase when clang++ targets the
+# MSVC ABI.  ProgramDatabase is only supported by the MSVC-style clang-cl
+# frontend, while this project intentionally uses the GNU-style clang++
+# frontend with Ninja.  Keep the property empty so Clang emits its normal
+# debug information instead of failing during CMake generation.
+if (WIN32 AND CMAKE_CXX_COMPILER MATCHES "(^|[/\\\\])clang\\+\\+(\\.exe)?$")
+    set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT "")
+endif()
+
 # 项目相关
 if (WITH_CUDA)
     project(MoerEngine LANGUAGES CXX C CUDA)

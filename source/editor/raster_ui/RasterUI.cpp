@@ -544,6 +544,38 @@ void RasterUI::ShowConfig() {
             "1.0x = physical comparison; higher values are display/art direction only. "
             "Does not affect tensors, history, GT, or exports."
         );
+        ImGui::SeparatorText("Neural SSR");
+#if WITH_CUDA
+        ImGui::BeginDisabled(m_config.ssr_sequence_is_capturing);
+        ImGui::Checkbox("Enable Neural SSR (TensorRT)", &m_config.ssr_neural_enabled);
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (ImGui::Button("Reload Neural Model")) {
+            m_config.ssr_neural_reload_requested = true;
+        }
+        ImGui::TextWrapped("%s", m_config.ssr_neural_status.c_str());
+        if (m_config.ssr_neural_model_width > 0 && m_config.ssr_neural_model_height > 0) {
+            ImGui::TextDisabled(
+                "Model: %d x %d, history: %s",
+                m_config.ssr_neural_model_width,
+                m_config.ssr_neural_model_height,
+                m_config.ssr_neural_history_valid ? "valid" : "initializing"
+            );
+        }
+        ImGui::TextDisabled(
+            "Model path: asset/ai/onnx_models/neural_ssr_student.onnx. "
+            "The fixed ONNX shape may be lower than render resolution but must match its aspect ratio."
+        );
+        ImGui::TextDisabled(
+            "Neural SSR replaces the realtime reflection composite only. "
+            "GT/debug views and dataset exports keep their original contracts."
+        );
+#else
+        ImGui::BeginDisabled(true);
+        ImGui::Checkbox("Enable Neural SSR (TensorRT)", &m_config.ssr_neural_enabled);
+        ImGui::EndDisabled();
+        ImGui::TextDisabled("Requires configuring and rebuilding MoerEngine with WITH_CUDA=ON.");
+#endif
         ImGui::Checkbox(
             "Composite Accumulated 1spp Reference",
             &m_config.ssr_is_debug_accumulation_enabled

@@ -72,6 +72,10 @@ public:
         cuda_res.CreateAllocate(context, previousPassOutputTexture);
     }
 
+    void ReleaseResource() {
+        cuda_res.Free(context);
+    }
+
     uint Process(RasterContext& context, const RasterConfig& ui_config, uint input_image) {
         if (ui_config.ai_is_cuda_enabled == false)
             return input_image;

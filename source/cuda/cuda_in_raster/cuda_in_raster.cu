@@ -26,6 +26,28 @@ struct moer_half4 {
     __half w;
 };
 
+static __device__ float4 read_half4_surface(
+    cudaSurfaceObject_t* surface,
+    int                  x,
+    int                  y
+) {
+    const uint32_t offset = x * sizeof(__half) * 4;
+    uint32_t packed_xy = surf2Dread<uint32_t>(surface[0], offset, y);
+    uint32_t packed_zw = surf2Dread<uint32_t>(surface[0], offset + sizeof(uint32_t), y);
+    const __half* xy = reinterpret_cast<const __half*>(&packed_xy);
+    const __half* zw = reinterpret_cast<const __half*>(&packed_zw);
+    return make_float4(
+        __half2float(xy[0]),
+        __half2float(xy[1]),
+        __half2float(zw[0]),
+        __half2float(zw[1])
+    );
+}
+
+static __device__ float finite_or_zero(float value) {
+    return isfinite(value) ? value : 0.0f;
+}
+
 // 添加类型转换辅助函数
 template<typename T>
 __device__ T convert_float_to_type(float value);
@@ -822,6 +844,205 @@ void VisualizeFeatureBuf(
         dst_width,
         dst_height,
         debug_param
+    );
+}
+
+__global__ void PackNeuralSsrInput_Kernel(
+    cudaSurfaceObject_t* radiance_surface,
+    cudaSurfaceObject_t* lobe_surface,
+    cudaSurfaceObject_t* hit_data_surface,
+    cudaSurfaceObject_t* glossy_history_surface,
+    cudaSurfaceObject_t* geometry_history_surface,
+    __half*              output_buffer,
+    int                  source_width,
+    int                  source_height,
+    int                  destination_width,
+    int                  destination_height,
+    bool                 history_valid
+) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= destination_width || y >= destination_height) {
+        return;
+    }
+
+    // Center-aligned nearest sampling lets the Student run below display
+    // resolution without changing the 15-channel contract.
+    const int source_x = min(
+        ((2 * x + 1) * source_width) / (2 * destination_width),
+        source_width - 1
+    );
+    const int source_y = min(
+        ((2 * y + 1) * source_height) / (2 * destination_height),
+        source_height - 1
+    );
+    const float4 radiance = read_half4_surface(radiance_surface, source_x, source_y);
+    const float4 lobe = read_half4_surface(lobe_surface, source_x, source_y);
+    const float4 hit_data = read_half4_surface(hit_data_surface, source_x, source_y);
+    const float4 glossy = history_valid
+        ? read_half4_surface(glossy_history_surface, source_x, source_y)
+        : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    const float4 geometry = history_valid
+        ? read_half4_surface(geometry_history_surface, source_x, source_y)
+        : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+    const bool radiance_valid = isfinite(radiance.w) && radiance.w > 0.5f;
+    float channels[15];
+    channels[0] = radiance_valid
+        ? tone_map_reinhard_scalar(fmaxf(finite_or_zero(radiance.x), 0.0f), 1.0f)
+        : 0.0f;
+    channels[1] = radiance_valid
+        ? tone_map_reinhard_scalar(fmaxf(finite_or_zero(radiance.y), 0.0f), 1.0f)
+        : 0.0f;
+    channels[2] = radiance_valid
+        ? tone_map_reinhard_scalar(fmaxf(finite_or_zero(radiance.z), 0.0f), 1.0f)
+        : 0.0f;
+    channels[3] = finite_or_zero(lobe.x);
+    channels[4] = finite_or_zero(lobe.y);
+    channels[5] = finite_or_zero(lobe.z);
+    channels[6] = finite_or_zero(lobe.w);
+    channels[7] = finite_or_zero(hit_data.w);
+    channels[8] = finite_or_zero(hit_data.z);
+
+    const bool glossy_valid = history_valid && isfinite(glossy.w) && glossy.w > 0.5f;
+    const bool geometry_valid = history_valid && isfinite(geometry.w) && geometry.w > 0.5f;
+    channels[9]  = glossy_valid ? finite_or_zero(glossy.x) : 0.0f;
+    channels[10] = glossy_valid ? finite_or_zero(glossy.y) : 0.0f;
+    channels[11] = glossy_valid ? finite_or_zero(glossy.z) : 0.0f;
+    channels[12] = geometry_valid ? finite_or_zero(geometry.x) : 0.0f;
+    channels[13] = geometry_valid ? finite_or_zero(geometry.y) : 0.0f;
+    channels[14] = geometry_valid ? finite_or_zero(geometry.z) : 0.0f;
+
+    const int pixel_index = y * destination_width + x;
+    const int pixel_count = destination_width * destination_height;
+#pragma unroll
+    for (int channel = 0; channel < 15; ++channel) {
+        output_buffer[channel * pixel_count + pixel_index] = __float2half(channels[channel]);
+    }
+}
+
+void PackNeuralSsrInput(
+    dim3                 grid_size,
+    dim3                 block_size,
+    cudaStream_t         stream,
+    cudaSurfaceObject_t* radiance_surface,
+    cudaSurfaceObject_t* lobe_surface,
+    cudaSurfaceObject_t* hit_data_surface,
+    cudaSurfaceObject_t* glossy_history_surface,
+    cudaSurfaceObject_t* geometry_history_surface,
+    __half*              output_buffer,
+    int                  source_width,
+    int                  source_height,
+    int                  destination_width,
+    int                  destination_height,
+    bool                 history_valid
+) {
+    PackNeuralSsrInput_Kernel<<<grid_size, block_size, 0, stream>>>(
+        radiance_surface,
+        lobe_surface,
+        hit_data_surface,
+        glossy_history_surface,
+        geometry_history_surface,
+        output_buffer,
+        source_width,
+        source_height,
+        destination_width,
+        destination_height,
+        history_valid
+    );
+}
+
+static __device__ float sample_neural_prediction(
+    const __half* buffer,
+    int           channel,
+    int           x,
+    int           y,
+    int           width,
+    int           height
+) {
+    x = max(0, min(x, width - 1));
+    y = max(0, min(y, height - 1));
+    return finite_or_zero(__half2float(buffer[(channel * height + y) * width + x]));
+}
+
+__global__ void WriteNeuralSsrPrediction_Kernel(
+    cudaSurfaceObject_t* destination_surface,
+    const __half*        prediction_buffer,
+    int                  source_width,
+    int                  source_height,
+    int                  destination_width,
+    int                  destination_height
+) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= destination_width || y >= destination_height) {
+        return;
+    }
+
+    const float source_x = (x + 0.5f) * source_width / destination_width - 0.5f;
+    const float source_y = (y + 0.5f) * source_height / destination_height - 0.5f;
+    const int x0 = __float2int_rd(source_x);
+    const int y0 = __float2int_rd(source_y);
+    const float tx = source_x - x0;
+    const float ty = source_y - y0;
+
+    float values[3];
+#pragma unroll
+    for (int channel = 0; channel < 3; ++channel) {
+        const float v00 = sample_neural_prediction(
+            prediction_buffer, channel, x0, y0, source_width, source_height
+        );
+        const float v10 = sample_neural_prediction(
+            prediction_buffer, channel, x0 + 1, y0, source_width, source_height
+        );
+        const float v01 = sample_neural_prediction(
+            prediction_buffer, channel, x0, y0 + 1, source_width, source_height
+        );
+        const float v11 = sample_neural_prediction(
+            prediction_buffer, channel, x0 + 1, y0 + 1, source_width, source_height
+        );
+        values[channel] = fminf(
+            fmaxf(lerp(lerp(v00, v10, tx), lerp(v01, v11, tx), ty), 0.0f),
+            1.0f
+        );
+    }
+
+    __half output[4] = {
+        __float2half(values[0]),
+        __float2half(values[1]),
+        __float2half(values[2]),
+        __float2half(1.0f)
+    };
+    const uint32_t offset = x * sizeof(__half) * 4;
+#pragma unroll
+    for (int channel = 0; channel < 4; ++channel) {
+        surf2Dwrite(
+            *reinterpret_cast<uint16_t*>(&output[channel]),
+            destination_surface[0],
+            offset + channel * sizeof(__half),
+            y
+        );
+    }
+}
+
+void WriteNeuralSsrPrediction(
+    dim3                 grid_size,
+    dim3                 block_size,
+    cudaStream_t         stream,
+    cudaSurfaceObject_t* destination_surface,
+    const __half*        prediction_buffer,
+    int                  source_width,
+    int                  source_height,
+    int                  destination_width,
+    int                  destination_height
+) {
+    WriteNeuralSsrPrediction_Kernel<<<grid_size, block_size, 0, stream>>>(
+        destination_surface,
+        prediction_buffer,
+        source_width,
+        source_height,
+        destination_width,
+        destination_height
     );
 }
 

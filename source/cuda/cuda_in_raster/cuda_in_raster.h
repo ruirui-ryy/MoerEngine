@@ -188,6 +188,43 @@ MOER_CUDA_API void VisualizeFeatureBuf(
     float                debug_param
 );
 
+/** Pack the paper's 15-channel recurrent neural SSR input in NCHW FP16.
+ * All source textures are full-resolution PF_R16G16B16A16_SFLOAT surfaces.
+ * Radiance is hit-masked and Reinhard encoded; recurrent histories are
+ * already Reinhard-LDR Student predictions and must not be tone-mapped again.
+ */
+MOER_CUDA_API void PackNeuralSsrInput(
+    dim3                 grid_size,
+    dim3                 block_size,
+    cudaStream_t         stream,
+    cudaSurfaceObject_t* radiance_surface,
+    cudaSurfaceObject_t* lobe_surface,
+    cudaSurfaceObject_t* hit_data_surface,
+    cudaSurfaceObject_t* glossy_history_surface,
+    cudaSurfaceObject_t* geometry_history_surface,
+    __half*              output_buffer,
+    int                  source_width,
+    int                  source_height,
+    int                  destination_width,
+    int                  destination_height,
+    bool                 history_valid
+);
+
+/** Bilinearly upscale a 3-channel NCHW FP16 Student prediction into an
+ * R16G16B16A16_SFLOAT Vulkan surface. Values remain Reinhard-LDR.
+ */
+MOER_CUDA_API void WriteNeuralSsrPrediction(
+    dim3                 grid_size,
+    dim3                 block_size,
+    cudaStream_t         stream,
+    cudaSurfaceObject_t* destination_surface,
+    const __half*        prediction_buffer,
+    int                  source_width,
+    int                  source_height,
+    int                  destination_width,
+    int                  destination_height
+);
+
 /*
   Solve for each batch:
     (XTX_b + eps * I) * W_b = XTY_b

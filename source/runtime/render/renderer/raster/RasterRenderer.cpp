@@ -39,6 +39,7 @@
 
 #if WITH_CUDA
 #include "CudaPass.h"
+#include "NeuralSsrTensorRTPass.h"
 #include "TensorRTPass.h"
 #endif
 
@@ -918,6 +919,7 @@ RasterRenderer::RasterRenderer(
         raster_context.textures.camera_motion_vector.tex,
         raster_context.textures.ao_output_ambient_only_1.tex
     );
+    neural_ssr_tensor_rt_pass = MakeUnique<NeuralSsrTensorRTPass>(raster_context);
 #endif
 
     cmd_list.UpdateBindlessArray(bindless_array);
@@ -934,6 +936,11 @@ RasterRenderer::RasterRenderer(
 
 RasterRenderer::~RasterRenderer() {
     auto& raster_context = *raster_context_ptr;
+#if WITH_CUDA
+    neural_ssr_tensor_rt_pass.reset();
+    tensor_rt_pass.reset();
+    cuda_pass.reset();
+#endif
     raster_context.FreeFrameBuffers(true);
 
     // 下面这段需要在Renderer子类中执行。否则各种Pass对象被Release的时候，对应的资源还没有被释放
@@ -1024,6 +1031,11 @@ bool RasterRenderer::RunSingle(const SharedPtr<EditorConfig> editor_config, cons
     } else if (window_state == EWindowState::SizeChanged) {
         LOG_INFO("Size Changed.");
 
+#if WITH_CUDA
+        neural_ssr_tensor_rt_pass->ReleaseResource(raster_config);
+        tensor_rt_pass->ReleaseResource();
+        cuda_pass->ReleaseResource();
+#endif
         raster_context.FreeFrameBuffers(false);
         raster_context.CreateFrameBuffers();
         // raster_context.UploadExternalFrameBuffers(); // 窗口大小变化时，外部纹理不会变化，所以不需要上传
@@ -1044,6 +1056,7 @@ bool RasterRenderer::RunSingle(const SharedPtr<EditorConfig> editor_config, cons
             raster_context.textures.camera_motion_vector.tex,
             raster_context.textures.ao_output_ambient_only_1.tex
         );
+        cuda_pass->RecreateResource(raster_context.textures.ao_output.tex);
 #endif
 
         if (hooks.on_raster_register_frame_buffers) {
@@ -1433,13 +1446,52 @@ bool RasterRenderer::RunSingle(const SharedPtr<EditorConfig> editor_config, cons
             stochastic_seed_base,
             stochastic_frame_identity
         );
-        processing_image = ssr_pass->Process(
+        const TextureWithHandle ssr_input_image = processing_image;
+        TextureWithHandle neural_recurrent_history{};
+        bool neural_recurrent_history_valid = false;
+#if WITH_CUDA
+        const bool neural_runtime_enabled =
+            raster_config.ssr_neural_enabled
+            && raster_config.ssr_is_ssr_enabled
+            && !raster_config.ssr_sequence_is_capturing
+            && !raster_config.ssr_export_requested
+            && !raster_config.ssr_constant_incident_radiance_test
+            && !raster_config.ssr_radiance_decomposition_test;
+        const bool neural_runtime_ready = neural_ssr_tensor_rt_pass->Prepare(
+            raster_context,
+            raster_config,
+            neural_runtime_enabled
+        );
+        if (neural_runtime_ready) {
+            neural_recurrent_history = raster_context.textures.ssr_neural_prediction;
+            neural_recurrent_history_valid =
+                neural_ssr_tensor_rt_pass->HasValidHistory();
+        }
+#endif
+        TextureWithHandle realtime_ssr_image = ssr_pass->Process(
             raster_context,
             raster_config,
             camera,
-            processing_image,
-            stochastic_seed
+            ssr_input_image,
+            stochastic_seed,
+            neural_recurrent_history,
+            neural_recurrent_history_valid
         );
+        processing_image = realtime_ssr_image;
+#if WITH_CUDA
+        if (neural_runtime_ready) {
+            processing_image = neural_ssr_tensor_rt_pass->Process(
+                raster_context,
+                raster_config,
+                ssr_input_image,
+                realtime_ssr_image
+            );
+        }
+#else
+        raster_config.ssr_neural_model_ready = false;
+        raster_config.ssr_neural_history_valid = false;
+        raster_config.ssr_neural_status = "Neural SSR requires a WITH_CUDA TensorRT build";
+#endif
         ssr_ground_truth_pass->Process(raster_context, raster_config, camera);
 
         if (sequence_capture.phase == SsrSequenceCaptureState::Phase::APPLY_POSE) {

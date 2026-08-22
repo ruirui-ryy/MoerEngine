@@ -11,6 +11,7 @@
 
 #include "log/LogSystem.h"
 #include "misc/Timer.h"
+#include "config/ConfigManager.h"
 #include "shader/ShaderPipeline.h"
 #include "shaderheaders/shared/raster/post_process/ShaderParameters.h"
 
@@ -115,6 +116,11 @@ public:
             LoadEngineFromOnnx();
         }
 
+        if (!engine) {
+            LOG_ERROR("TensorRT engine creation failed for '{}'.", onnx_path);
+            return;
+        }
+
         // Context
         context = std::unique_ptr<IExecutionContext>(engine->createExecutionContext());
         if (!context) {
@@ -125,6 +131,10 @@ public:
         LOG_INFO("Created TensorRT IExecutionContext.");
 
         CreateBuffers(/* is_verbose */ true);
+    }
+
+    bool IsReady() const {
+        return engine != nullptr && context != nullptr;
     }
 
     ~TensorRTEngine() {
@@ -183,6 +193,9 @@ public:
 
     // MARK: Load Zero
     void LoadZeroToBuffers() {
+        if (!IsReady()) {
+            return;
+        }
         int nbIOTensors = engine->getNbIOTensors();
 
         for (int i = 0; i < nbIOTensors; ++i) {
@@ -445,11 +458,16 @@ public:
         }
     }
 
-    void Run(const cudaStream_t& stream_to_run) {
+    bool Run(const cudaStream_t& stream_to_run) {
+        if (!IsReady()) {
+            LOG_ERROR("TRT Pass: attempted to run an invalid engine '{}'.", onnx_path);
+            return false;
+        }
         bool is_success = context->enqueueV3(stream_to_run);
         if (!is_success) {
             LOG_ERROR("TRT Pass: enqueueV3 failed.");
         }
+        return is_success;
     }
 
 private:
@@ -632,6 +650,11 @@ private:
     // MARK: CreateBuffers
     void CreateBuffers(bool is_verbose) {
 
+        if (!IsReady()) {
+            LOG_ERROR("Cannot create TensorRT buffers before the engine and context are ready.");
+            return;
+        }
+
         auto get_element_size = [](const DataType& dtype) {
             switch (dtype) {
                 case DataType::kFLOAT:
@@ -786,6 +809,10 @@ public:
     ) {
         res.reset();
         res = MakeUnique<TensorRTResource>(context, ao_tex, depth_tex, color_tex, motion_tex, prev_ao_tex);
+    }
+
+    void ReleaseResource() {
+        res.reset();
     }
 
     /**

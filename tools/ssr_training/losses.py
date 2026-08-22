@@ -135,6 +135,147 @@ def masked_l1_loss(
     return numerator / denominator.clamp_min(epsilon)
 
 
+def masked_opponent_chroma_loss(
+    prediction: torch.Tensor,
+    target: torch.Tensor,
+    mask: torch.Tensor,
+    *,
+    epsilon: float = 1e-8,
+    target_chroma_gain: float = 0.0,
+) -> torch.Tensor:
+    """Masked L1 in two luminance-independent opponent color channels.
+
+    The transform uses the chroma terms from YCoCg:
+
+        Co = 0.5 * (R - B)
+        Cg = 0.5 * G - 0.25 * (R + B)
+
+    Equal RGB changes therefore produce zero loss, allowing luminance and
+    color saturation to be controlled independently.  ``target_chroma_gain``
+    raises the relative weight of saturated target pixels while normalizing by
+    the resulting total weight, so it does not implicitly raise the global
+    loss scale.  A gain of zero exactly preserves the uniform objective.
+    """
+
+    if prediction.shape != target.shape:
+        raise ValueError(
+            f"Prediction shape {tuple(prediction.shape)} does not match "
+            f"target shape {tuple(target.shape)}"
+        )
+    if prediction.ndim != 4 or prediction.shape[1] != 3:
+        raise ValueError("Opponent chroma inputs must use [N,3,H,W] layout")
+    if not prediction.is_floating_point() or not target.is_floating_point():
+        raise TypeError("Prediction and target must be floating-point tensors")
+    if target_chroma_gain < 0.0:
+        raise ValueError("target_chroma_gain must be non-negative")
+
+    def opponent(value: torch.Tensor) -> torch.Tensor:
+        red, green, blue = value.unbind(dim=1)
+        co = 0.5 * (red - blue)
+        cg = 0.5 * green - 0.25 * (red + blue)
+        return torch.stack((co, cg), dim=1)
+
+    prediction_chroma = opponent(prediction)
+    target_chroma = opponent(target)
+    valid = _expanded_mask(
+        mask.to(dtype=prediction.dtype),
+        prediction_chroma,
+    ).clamp(0.0, 1.0)
+    target_magnitude = target_chroma.square().sum(dim=1, keepdim=True).sqrt()
+    pixel_weight = 1.0 + float(target_chroma_gain) * target_magnitude
+    weighted_valid = valid * pixel_weight
+    numerator = (
+        (prediction_chroma - target_chroma).abs().mul(weighted_valid).sum()
+    )
+    return numerator / weighted_valid.sum().clamp_min(epsilon)
+
+
+def masked_opponent_chroma_direction_loss(
+    prediction: torch.Tensor,
+    target: torch.Tensor,
+    mask: torch.Tensor,
+    *,
+    minimum_target_chroma: float = 0.01,
+    epsilon: float = 1e-4,
+) -> torch.Tensor:
+    """Penalize incorrect opponent-chroma direction on colorful GT pixels.
+
+    Unlike chroma magnitude or RGB reconstruction, this angular term cannot be
+    minimized by predicting one dataset-average hue everywhere.  Target chroma
+    magnitude weights the mean, and nearly neutral targets are excluded because
+    their hue is undefined.
+    """
+
+    if prediction.shape != target.shape:
+        raise ValueError(
+            f"Prediction shape {tuple(prediction.shape)} does not match "
+            f"target shape {tuple(target.shape)}"
+        )
+    if prediction.ndim != 4 or prediction.shape[1] != 3:
+        raise ValueError("Opponent chroma inputs must use [N,3,H,W] layout")
+    if minimum_target_chroma < 0.0:
+        raise ValueError("minimum_target_chroma must be non-negative")
+    if epsilon <= 0.0:
+        raise ValueError("epsilon must be positive")
+
+    def opponent(value: torch.Tensor) -> torch.Tensor:
+        red, green, blue = value.unbind(dim=1)
+        return torch.stack(
+            (
+                0.5 * (red - blue),
+                0.5 * green - 0.25 * (red + blue),
+            ),
+            dim=1,
+        )
+
+    prediction_chroma = opponent(prediction)
+    target_chroma = opponent(target)
+    # Add epsilon inside sqrt so the derivative is finite at exactly zero
+    # chroma.  Clamping after sqrt would still backpropagate through sqrt(0).
+    prediction_magnitude = (
+        prediction_chroma.square().sum(dim=1, keepdim=True) + epsilon * epsilon
+    ).sqrt()
+    target_magnitude = (
+        target_chroma.square().sum(dim=1, keepdim=True) + epsilon * epsilon
+    ).sqrt()
+    cosine = (prediction_chroma * target_chroma).sum(dim=1, keepdim=True) / (
+        prediction_magnitude * target_magnitude
+    )
+    cosine = cosine.clamp(-1.0, 1.0)
+    scalar_mask = mask[:, :1].to(dtype=prediction.dtype).clamp(0.0, 1.0)
+    colorful = (target_magnitude >= minimum_target_chroma).to(prediction.dtype)
+    weight = scalar_mask * colorful * target_magnitude
+    return ((1.0 - cosine) * weight).sum() / weight.sum().clamp_min(epsilon)
+
+
+def masked_feature_l2_loss(
+    aligned_student: torch.Tensor,
+    teacher: torch.Tensor,
+    mask: torch.Tensor,
+) -> torch.Tensor:
+    """Mean squared feature error inside a resized reflection mask."""
+
+    if aligned_student.shape != teacher.shape:
+        raise ValueError(
+            "Aligned student and teacher feature shapes must match, got "
+            f"{tuple(aligned_student.shape)} and {tuple(teacher.shape)}"
+        )
+    if aligned_student.ndim != 4:
+        raise ValueError("Feature tensors must use [N,C,H,W] layout")
+    if mask.ndim != 4 or mask.shape[0] != aligned_student.shape[0]:
+        raise ValueError("Feature mask must use compatible [N,1,H,W] layout")
+    scalar_mask = mask[:, :1].to(dtype=aligned_student.dtype)
+    if scalar_mask.shape[-2:] != aligned_student.shape[-2:]:
+        scalar_mask = F.interpolate(
+            scalar_mask,
+            size=aligned_student.shape[-2:],
+            mode="nearest",
+        )
+    valid = scalar_mask.expand_as(aligned_student)
+    squared_error = (aligned_student - teacher.detach()).square() * valid
+    return squared_error.sum() / valid.sum().clamp_min(1.0)
+
+
 class MaskedL1Loss(nn.Module):
     """Module wrapper around :func:`masked_l1_loss`."""
 
@@ -152,6 +293,62 @@ class MaskedL1Loss(nn.Module):
             prediction,
             target,
             mask,
+            epsilon=self.epsilon,
+        )
+
+
+class MaskedOpponentChromaLoss(nn.Module):
+    """Module wrapper around :func:`masked_opponent_chroma_loss`."""
+
+    def __init__(
+        self,
+        epsilon: float = 1e-8,
+        target_chroma_gain: float = 0.0,
+    ) -> None:
+        super().__init__()
+        if target_chroma_gain < 0.0:
+            raise ValueError("target_chroma_gain must be non-negative")
+        self.epsilon = float(epsilon)
+        self.target_chroma_gain = float(target_chroma_gain)
+
+    def forward(
+        self,
+        prediction: torch.Tensor,
+        target: torch.Tensor,
+        mask: torch.Tensor,
+    ) -> torch.Tensor:
+        return masked_opponent_chroma_loss(
+            prediction,
+            target,
+            mask,
+            epsilon=self.epsilon,
+            target_chroma_gain=self.target_chroma_gain,
+        )
+
+
+class MaskedOpponentChromaDirectionLoss(nn.Module):
+    """Module wrapper around opponent-chroma angular error."""
+
+    def __init__(
+        self,
+        minimum_target_chroma: float = 0.01,
+        epsilon: float = 1e-4,
+    ) -> None:
+        super().__init__()
+        self.minimum_target_chroma = float(minimum_target_chroma)
+        self.epsilon = float(epsilon)
+
+    def forward(
+        self,
+        prediction: torch.Tensor,
+        target: torch.Tensor,
+        mask: torch.Tensor,
+    ) -> torch.Tensor:
+        return masked_opponent_chroma_direction_loss(
+            prediction,
+            target,
+            mask,
+            minimum_target_chroma=self.minimum_target_chroma,
             epsilon=self.epsilon,
         )
 
@@ -639,6 +836,9 @@ class PaperSpatialLoss(nn.Module):
         ms_ssim_weight: float = 0.9,
         vgg_weight: float = 0.1,
         masked_l1_weight: float = 0.0,
+        masked_chroma_weight: float = 0.0,
+        masked_chroma_direction_weight: float = 0.0,
+        target_chroma_gain: float = 0.0,
         vgg_weights_path: str | Path | None = None,
         vgg_download_directory: str | Path | None = None,
     ) -> None:
@@ -647,13 +847,35 @@ class PaperSpatialLoss(nn.Module):
             raise ValueError("Spatial component weights must be non-negative")
         if ms_ssim_weight == 0.0 and vgg_weight == 0.0:
             raise ValueError("At least one spatial component must be enabled")
-        if not 0.0 <= masked_l1_weight <= 1.0:
-            raise ValueError("Masked L1 weight must be in [0,1]")
+        if min(
+            masked_l1_weight,
+            masked_chroma_weight,
+            masked_chroma_direction_weight,
+        ) < 0.0:
+            raise ValueError("Auxiliary spatial weights must be non-negative")
+        if target_chroma_gain < 0.0:
+            raise ValueError("Target chroma gain must be non-negative")
+        auxiliary_weight = (
+            masked_l1_weight
+            + masked_chroma_weight
+            + masked_chroma_direction_weight
+        )
+        if auxiliary_weight > 1.0:
+            raise ValueError("Auxiliary spatial weights must sum to at most one")
         self.ms_ssim_weight = float(ms_ssim_weight)
         self.vgg_weight = float(vgg_weight)
         self.masked_l1_weight = float(masked_l1_weight)
+        self.masked_chroma_weight = float(masked_chroma_weight)
+        self.masked_chroma_direction_weight = float(
+            masked_chroma_direction_weight
+        )
+        self.target_chroma_gain = float(target_chroma_gain)
         self.ms_ssim = MaskedMsSsimLoss()
         self.masked_l1 = MaskedL1Loss()
+        self.masked_chroma = MaskedOpponentChromaLoss(
+            target_chroma_gain=self.target_chroma_gain
+        )
+        self.masked_chroma_direction = MaskedOpponentChromaDirectionLoss()
         self.vgg = (
             MaskedVggPerceptualLoss(
                 vgg_weights_path,
@@ -684,9 +906,27 @@ class PaperSpatialLoss(nn.Module):
             if self.masked_l1_weight > 0.0
             else prediction.sum() * 0.0
         )
+        masked_chroma_loss = (
+            self.masked_chroma(prediction, target, mask)
+            if self.masked_chroma_weight > 0.0
+            else prediction.sum() * 0.0
+        )
+        masked_chroma_direction_loss = (
+            self.masked_chroma_direction(prediction, target, mask)
+            if self.masked_chroma_direction_weight > 0.0
+            else prediction.sum() * 0.0
+        )
+        paper_weight = 1.0 - (
+            self.masked_l1_weight
+            + self.masked_chroma_weight
+            + self.masked_chroma_direction_weight
+        )
         total = (
-            (1.0 - self.masked_l1_weight) * paper_total
+            paper_weight * paper_total
             + self.masked_l1_weight * masked_l1_loss
+            + self.masked_chroma_weight * masked_chroma_loss
+            + self.masked_chroma_direction_weight
+            * masked_chroma_direction_loss
         )
         return total, ms_ssim_loss, vgg_loss
 
