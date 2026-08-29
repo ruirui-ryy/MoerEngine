@@ -1,0 +1,114 @@
+{
+  "contract": "moer_neural_ssr_teacher_onnx_v1",
+  "model": "teacher",
+  "checkpoint": {
+    "path": "D:\\Datasets\\MoerSSR\\models\\teacher_multiscene_v2_color_960\\teacher_best.pt",
+    "sha256": "81876d33ce3b53d0124ee5ccb4cceb4d78179e45f1051fa494a41810e304a8da",
+    "epoch": 143,
+    "global_step": 13728,
+    "best_validation_loss": 0.26922619086690247
+  },
+  "network": {
+    "architecture": "paper",
+    "normalization": "none",
+    "activation": "relu",
+    "base_channels": 64,
+    "feature_channels": [
+      64,
+      128,
+      256,
+      512,
+      1024
+    ],
+    "parameter_count": 11255321,
+    "output_mode": "direct",
+    "distillation_alignment_included": false
+  },
+  "onnx": {
+    "path": "D:\\Datasets\\MoerSSR\\models\\teacher_multiscene_v2_color_960\\teacher_multiscene_v2_color_960.onnx",
+    "sha256": "b1e206bbfcefcc8204eebe4c0313ee4b00f17d9d92071b2c5c764420e1ee8662",
+    "opset": 17,
+    "torch_version": "2.7.1+cu128",
+    "fixed_spatial_shape": true
+  },
+  "input": {
+    "name": "ssr_features",
+    "dtype": "float32",
+    "layout": "NCHW",
+    "shape": [
+      1,
+      15,
+      540,
+      960
+    ],
+    "channel_names": [
+      "noisy_ssr_r",
+      "noisy_ssr_g",
+      "noisy_ssr_b",
+      "lobe_major_radius",
+      "lobe_minor_radius",
+      "lobe_major_direction_x",
+      "lobe_major_direction_y",
+      "edge_factor",
+      "normalized_hit_distance",
+      "glossy_history_r",
+      "glossy_history_g",
+      "glossy_history_b",
+      "geometry_history_r",
+      "geometry_history_g",
+      "geometry_history_b"
+    ],
+    "radiance_encoding": "reinhard_ldr_x_over_one_plus_x",
+    "lobe_radius_range": [
+      0.0,
+      2.0
+    ],
+    "lobe_direction_range": [
+      -1.0,
+      1.0
+    ],
+    "edge_factor_range": [
+      0.0,
+      2.0
+    ],
+    "normalized_hit_distance_range": [
+      0.0,
+      1.0
+    ],
+    "history_contract": "glossy and geometry histories are externally warped previous Teacher predictions in Reinhard LDR"
+  },
+  "output": {
+    "name": "ssr_prediction",
+    "dtype": "float32",
+    "layout": "NCHW",
+    "shape": [
+      1,
+      3,
+      540,
+      960
+    ],
+    "encoding": "reinhard_ldr",
+    "range": [
+      0.0,
+      1.0
+    ],
+    "hdr_decode": "ldr / max(1 - ldr, epsilon)"
+  },
+  "numerical_validation": {
+    "backend": "onnxruntime",
+    "providers": [
+      "CPUExecutionProvider"
+    ],
+    "absolute_tolerance": 0.001,
+    "cases": {
+      "zero": {
+        "maximum_absolute_error": 0.00018824543803930283,
+        "mean_absolute_error": 8.614457328803837e-06
+      },
+      "representative_random": {
+        "maximum_absolute_error": 0.0005574524402618408,
+        "mean_absolute_error": 7.740411820122972e-05
+      }
+    }
+  }
+}

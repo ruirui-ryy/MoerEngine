@@ -549,6 +549,15 @@ void RasterUI::ShowConfig() {
         ImGui::BeginDisabled(m_config.ssr_sequence_is_capturing);
         ImGui::Checkbox("Enable Neural SSR (TensorRT)", &m_config.ssr_neural_enabled);
         ImGui::EndDisabled();
+        const char* neural_models[] = {"Student", "Teacher (multi-scene v2, 960x540)"};
+        if (ImGui::Combo(
+                "Neural Model",
+                &m_config.ssr_neural_model,
+                neural_models,
+                IM_ARRAYSIZE(neural_models)
+            )) {
+            m_config.ssr_neural_reload_requested = true;
+        }
         ImGui::SameLine();
         if (ImGui::Button("Reload Neural Model")) {
             m_config.ssr_neural_reload_requested = true;
@@ -563,13 +572,40 @@ void RasterUI::ShowConfig() {
             );
         }
         ImGui::TextDisabled(
-            "Model path: asset/ai/onnx_models/neural_ssr_student.onnx. "
+            "Model path: asset/ai/onnx_models/%s. "
             "The fixed ONNX shape may be lower than render resolution but must match its aspect ratio."
+            ,
+            m_config.ssr_neural_model == 1
+                ? "neural_ssr_teacher_multiscene_v2_color_960x540.onnx (Sponza fallback enabled)"
+                : "neural_ssr_student.onnx"
         );
         ImGui::TextDisabled(
             "Neural SSR replaces the realtime reflection composite only. "
             "GT/debug views and dataset exports keep their original contracts."
         );
+        const char* neural_views[] = {
+            "Composite",
+            "Prediction Raw (evaluation LDR)",
+            "Prediction Masked (evaluation LDR)",
+        };
+        ImGui::Combo(
+            "Neural View",
+            &m_config.ssr_neural_view,
+            neural_views,
+            IM_ARRAYSIZE(neural_views)
+        );
+        ImGui::TextDisabled(
+            "Prediction views bypass reflection intensity, scene composite, bloom, and tonemapping."
+        );
+        ImGui::BeginDisabled(!m_config.ssr_neural_model_ready);
+        if (ImGui::Button("Export Neural Snapshot")) {
+            m_config.ssr_neural_snapshot_requested = true;
+        }
+        ImGui::EndDisabled();
+        ImGui::TextDisabled(
+            "Snapshot includes TensorRT NCHW input/output, 1spp SSR, Teacher LDR/HDR, composite, and available GT."
+        );
+        ImGui::TextWrapped("%s", m_config.ssr_neural_snapshot_status.c_str());
 #else
         ImGui::BeginDisabled(true);
         ImGui::Checkbox("Enable Neural SSR (TensorRT)", &m_config.ssr_neural_enabled);

@@ -7,6 +7,7 @@
 
 #include "TensorRTPass.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -54,9 +55,12 @@ struct NeuralSsrTensorRTResource {
 class NeuralSsrTensorRTPass {
 public:
     explicit NeuralSsrTensorRTPass(RasterContext& context) :
-        model_path(
+        model_root(
             ConfigManager::GetInstance().GetEditorResourcePath()
-            / "ai" / "onnx_models" / "neural_ssr_student.onnx"
+            / "ai" / "onnx_models"
+        ),
+        model_path(
+            model_root / "neural_ssr_student.onnx"
         ) {
         GfxPsoCreateInfo pso_info(
             RHIRasterizeInfo::Preset(),
@@ -93,6 +97,33 @@ public:
         RasterConfig&  config,
         bool           runtime_enabled
     ) {
+        const int requested_model = config.ssr_neural_model == 1 ? 1 : 0;
+        const std::filesystem::path multiscene_teacher_path =
+            model_root / "neural_ssr_teacher_multiscene_v2_color_960x540.onnx";
+        const std::filesystem::path color_teacher_path =
+            model_root / "neural_ssr_teacher_color_960x540.onnx";
+        const std::filesystem::path requested_path = model_root / (
+            requested_model == 1
+                ? (
+                    std::filesystem::is_regular_file(multiscene_teacher_path)
+                        ? "neural_ssr_teacher_multiscene_v2_color_960x540.onnx"
+                        : (
+                            std::filesystem::is_regular_file(color_teacher_path)
+                                ? "neural_ssr_teacher_color_960x540.onnx"
+                                : "neural_ssr_teacher_960x540.onnx"
+                        )
+                )
+                : "neural_ssr_student.onnx"
+        );
+        if (requested_path != model_path) {
+            model_path = requested_path;
+            active_model = requested_model;
+            resource.reset();
+            engine.reset();
+            initialization_attempted = false;
+            history_valid = false;
+        }
+
         if (config.ssr_neural_reload_requested) {
             config.ssr_neural_reload_requested = false;
             resource.reset();
@@ -165,6 +196,56 @@ public:
 
     bool HasValidHistory() const {
         return history_valid;
+    }
+
+    bool CopyLastInferenceBuffers(
+        Array<byte>& input,
+        Array<byte>& output,
+        uint2&       resolution,
+        std::string& error
+    ) const {
+        if (!engine || !engine->IsReady() || model_width <= 0 || model_height <= 0) {
+            error = "Neural SSR engine is not ready";
+            return false;
+        }
+        const auto input_it = engine->device_mem_addr_map.find(kInputName);
+        const auto output_it = engine->device_mem_addr_map.find(kOutputName);
+        const auto input_size_it = engine->device_mem_size_map.find(kInputName);
+        const auto output_size_it = engine->device_mem_size_map.find(kOutputName);
+        if (
+            input_it == engine->device_mem_addr_map.end()
+            || output_it == engine->device_mem_addr_map.end()
+            || input_size_it == engine->device_mem_size_map.end()
+            || output_size_it == engine->device_mem_size_map.end()
+        ) {
+            error = "Neural SSR TensorRT I/O buffers are unavailable";
+            return false;
+        }
+        input.resize(input_size_it->second);
+        output.resize(output_size_it->second);
+        cudaError_t result = cudaMemcpy(
+            input.data(), input_it->second, input.size(), cudaMemcpyDeviceToHost
+        );
+        if (result == cudaSuccess) {
+            result = cudaMemcpy(
+                output.data(), output_it->second, output.size(), cudaMemcpyDeviceToHost
+            );
+        }
+        if (result != cudaSuccess) {
+            input.clear();
+            output.clear();
+            error = std::format(
+                "Failed to copy Neural SSR TensorRT buffers: {}",
+                cudaGetErrorString(result)
+            );
+            return false;
+        }
+        resolution = uint2(
+            static_cast<uint>(model_width),
+            static_cast<uint>(model_height)
+        );
+        error.clear();
+        return true;
     }
 
     TextureWithHandle Process(
@@ -275,13 +356,15 @@ public:
                 config.ssr_is_debug_accumulation_enabled
                 && config.ssr_debug_accumulated_frames > 0
             );
-        if (!config.ssr_is_composite_enabled || display_override) {
+        const bool prediction_preview = config.ssr_neural_view > 0;
+        if (!prediction_preview && (!config.ssr_is_composite_enabled || display_override)) {
             return fallback_image;
         }
 
         SsrNeuralCompositeParam param{};
         param.display_intensity = Max(config.ssr_display_intensity, 0.0f);
         param.inverse_reinhard_epsilon = 1e-3f;
+        param.preview_mode = static_cast<uint>(std::clamp(config.ssr_neural_view, 0, 2));
         context.cmd_list
             .Gfx(
                 composite_pipeline,
@@ -316,7 +399,11 @@ private:
             return false;
         }
 
-        LOG_INFO("Loading Neural SSR Student from '{}'.", model_path.generic_string());
+        LOG_INFO(
+            "Loading Neural SSR {} from '{}'.",
+            active_model == 1 ? "Teacher" : "Student",
+            model_path.generic_string()
+        );
         engine = MakeUnique<TensorRTEngine>(model_path.string());
         if (!engine->IsReady()) {
             config.ssr_neural_status = "TensorRT could not build the Neural SSR model";
@@ -378,12 +465,14 @@ private:
     static constexpr const char* kInputName = "ssr_features";
     static constexpr const char* kOutputName = "ssr_prediction";
 
+    std::filesystem::path model_root;
     std::filesystem::path model_path;
     UniquePtr<TensorRTEngine> engine;
     UniquePtr<NeuralSsrTensorRTResource> resource;
     SsrNeuralCompositePipeline composite_pipeline;
     int model_width = 0;
     int model_height = 0;
+    int active_model = 0;
     bool initialization_attempted = false;
     bool history_valid = false;
     bool was_runtime_enabled = false;

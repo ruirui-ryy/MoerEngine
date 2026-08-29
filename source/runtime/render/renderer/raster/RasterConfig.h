@@ -329,12 +329,16 @@ struct RasterConfig {
     // Neural SSR runtime. These fields remain present in non-CUDA builds so
     // UI/config code can report that the optional backend is unavailable.
     bool          ssr_neural_enabled                 = false;
+    int           ssr_neural_model                   = 1; // 0: Student, 1: Teacher
+    int           ssr_neural_view                    = 0; // 0: composite, 1: raw prediction, 2: masked prediction
+    bool          ssr_neural_snapshot_requested      = false;
     bool          ssr_neural_reload_requested        = false;
     bool          ssr_neural_model_ready             = false;
     bool          ssr_neural_history_valid           = false;
     int           ssr_neural_model_width             = 0;
     int           ssr_neural_model_height            = 0;
     std::string   ssr_neural_status                   = "Neural SSR has not been initialized";
+    std::string   ssr_neural_snapshot_status          = "No neural snapshot exported";
 
     // MARK: Bloom
     bool bloom_enabled = true;

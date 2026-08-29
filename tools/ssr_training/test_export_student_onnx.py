@@ -15,11 +15,12 @@ import torch
 from tools.ssr_training.dataset import INPUT_CHANNEL_NAMES
 from tools.ssr_training.export_student_onnx import (
     _build_manifest,
+    _load_deployment_checkpoint,
     _load_student_checkpoint,
     _make_validation_input,
     export_student_onnx,
 )
-from tools.ssr_training.model import create_student_unet
+from tools.ssr_training.model import create_student_unet, create_teacher_unet
 
 
 class StudentOnnxExportTests(unittest.TestCase):
@@ -60,16 +61,52 @@ class StudentOnnxExportTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "not a Student"):
                 _load_student_checkpoint(path, torch.device("cpu"))
 
+    def test_deployment_loader_accepts_paper_teacher(self) -> None:
+        with self._temporary_stem() as stem:
+            model = create_teacher_unet(
+                2, architecture="paper", normalization="none"
+            )
+            path = stem.with_suffix(".pt")
+            torch.save(
+                {
+                    "model": "teacher",
+                    "architecture": "paper",
+                    "normalization": "none",
+                    "model_state_dict": model.state_dict(),
+                    "base_channels": 2,
+                    "input_channel_names": INPUT_CHANNEL_NAMES,
+                    "arguments": {"output_mode": "direct"},
+                },
+                path,
+            )
+            loaded, checkpoint = _load_deployment_checkpoint(
+                path, torch.device("cpu")
+            )
+            onnx_path = stem.with_suffix(".onnx")
+            onnx_path.write_bytes(b"placeholder")
+            manifest = _build_manifest(
+                path, onnx_path, checkpoint, loaded, 32, 48, 17, None
+            )
+        self.assertEqual(manifest["model"], "teacher")
+        self.assertEqual(manifest["network"]["architecture"], "paper")
+        self.assertEqual(manifest["input"]["shape"], [1, 15, 32, 48])
+
     def test_validation_input_obeys_channel_ranges(self) -> None:
         value = _make_validation_input(
             16, 20, seed=3, device=torch.device("cpu")
         )
         self.assertEqual(tuple(value.shape), (1, 15, 16, 20))
+        self.assertGreater(float(value[:, 3:5].max()), 1.0)
+        self.assertLessEqual(float(value[:, 3:5].max()), 2.0)
         self.assertGreaterEqual(float(value[:, 5:7].min()), -1.0)
         self.assertLessEqual(float(value[:, 5:7].max()), 1.0)
-        unsigned = torch.cat((value[:, :5], value[:, 7:]), dim=1)
-        self.assertGreaterEqual(float(unsigned.min()), 0.0)
-        self.assertLessEqual(float(unsigned.max()), 1.0)
+        self.assertGreater(float(value[:, 7:8].max()), 1.0)
+        self.assertLessEqual(float(value[:, 7:8].max()), 2.0)
+        unit_range = torch.cat(
+            (value[:, :3], value[:, 8:9], value[:, 9:]), dim=1
+        )
+        self.assertGreaterEqual(float(unit_range.min()), 0.0)
+        self.assertLessEqual(float(unit_range.max()), 1.0)
 
     def test_manifest_records_fixed_recurrent_contract(self) -> None:
         with self._temporary_stem() as stem:
@@ -92,6 +129,8 @@ class StudentOnnxExportTests(unittest.TestCase):
         self.assertEqual(manifest["input"]["shape"], [1, 15, 64, 96])
         self.assertEqual(manifest["output"]["shape"], [1, 3, 64, 96])
         self.assertEqual(manifest["input"]["channel_names"], list(INPUT_CHANNEL_NAMES))
+        self.assertEqual(manifest["input"]["lobe_radius_range"], [0.0, 2.0])
+        self.assertEqual(manifest["input"]["edge_factor_range"], [0.0, 2.0])
         self.assertFalse(manifest["network"]["distillation_alignment_included"])
         self.assertEqual(manifest["output"]["encoding"], "reinhard_ldr")
 

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 import torch
 from torch import nn
@@ -11,6 +11,42 @@ from torch.nn import functional as F
 
 TEACHER_RADIANCE_HISTORY_CHANNELS = (0, 1, 2, 9, 10, 11, 12, 13, 14)
 TEACHER_AUXILIARY_CHANNELS = (3, 4, 5, 6, 7, 8)
+LEGACY_ARCHITECTURE = "legacy"
+PAPER_ARCHITECTURE = "paper"
+SUPPORTED_ARCHITECTURES = (LEGACY_ARCHITECTURE, PAPER_ARCHITECTURE)
+SUPPORTED_NORMALIZATIONS = ("none", "groupnorm")
+
+
+def checkpoint_architecture(checkpoint: Mapping[str, object]) -> str:
+    """Read an architecture version, treating pre-versioning files as legacy."""
+
+    arguments = checkpoint.get("arguments", {})
+    argument_architecture = (
+        arguments.get("architecture") if isinstance(arguments, Mapping) else None
+    )
+    architecture = str(
+        checkpoint.get("architecture", argument_architecture or LEGACY_ARCHITECTURE)
+    )
+    if architecture not in SUPPORTED_ARCHITECTURES:
+        raise ValueError(f"Unsupported checkpoint architecture {architecture!r}")
+    return architecture
+
+
+def checkpoint_normalization(checkpoint: Mapping[str, object]) -> str:
+    """Read normalization with explicit backward-compatible legacy fallback."""
+
+    architecture = checkpoint_architecture(checkpoint)
+    arguments = checkpoint.get("arguments", {})
+    argument_normalization = (
+        arguments.get("normalization") if isinstance(arguments, Mapping) else None
+    )
+    fallback = "groupnorm" if architecture == LEGACY_ARCHITECTURE else "none"
+    normalization = str(
+        checkpoint.get("normalization", argument_normalization or fallback)
+    )
+    if normalization not in SUPPORTED_NORMALIZATIONS:
+        raise ValueError(f"Unsupported checkpoint normalization {normalization!r}")
+    return normalization
 
 
 def _group_count(channel_count: int, maximum_groups: int = 8) -> int:
@@ -632,6 +668,359 @@ class StudentFeatureAlignment(nn.Module):
         return self.projection(value)
 
 
+def _paper_normalization(name: str, channels: int) -> nn.Module:
+    if name == "none":
+        return nn.Identity()
+    if name == "groupnorm":
+        return nn.GroupNorm(_group_count(channels), channels)
+    raise ValueError(
+        f"Unsupported normalization {name!r}; expected one of "
+        f"{SUPPORTED_NORMALIZATIONS}"
+    )
+
+
+class PaperSeparableConvBlock(nn.Module):
+    """Paper 3x3 depthwise convolution followed by 1x1 pointwise convolution."""
+
+    def __init__(
+        self,
+        input_channels: int,
+        output_channels: int,
+        *,
+        dilation: int = 1,
+        normalization: str = "none",
+    ) -> None:
+        super().__init__()
+        if input_channels <= 0 or output_channels <= 0:
+            raise ValueError("Paper convolution channels must be positive")
+        if dilation <= 0:
+            raise ValueError("Paper convolution dilation must be positive")
+        use_bias = normalization == "none"
+        self.depthwise = nn.Conv2d(
+            input_channels,
+            input_channels,
+            kernel_size=3,
+            padding=dilation,
+            dilation=dilation,
+            groups=input_channels,
+            bias=use_bias,
+        )
+        self.depthwise_normalization = _paper_normalization(
+            normalization, input_channels
+        )
+        self.pointwise = nn.Conv2d(
+            input_channels,
+            output_channels,
+            kernel_size=1,
+            bias=use_bias,
+        )
+        self.pointwise_normalization = _paper_normalization(
+            normalization, output_channels
+        )
+        self.activation = nn.ReLU(inplace=False)
+
+    def forward(self, value: torch.Tensor) -> torch.Tensor:
+        value = self.activation(
+            self.depthwise_normalization(self.depthwise(value))
+        )
+        return self.activation(
+            self.pointwise_normalization(self.pointwise(value))
+        )
+
+
+class PaperEncoder(nn.Module):
+    """Five encoder levels separated by parameter-free average pooling."""
+
+    def __init__(
+        self,
+        input_channels: int,
+        feature_channels: Sequence[int],
+        *,
+        dilation: int,
+        normalization: str,
+    ) -> None:
+        super().__init__()
+        features = tuple(int(value) for value in feature_channels)
+        self.blocks = nn.ModuleList(
+            PaperSeparableConvBlock(
+                input_channels if index == 0 else features[index - 1],
+                output_channels,
+                dilation=dilation,
+                normalization=normalization,
+            )
+            for index, output_channels in enumerate(features)
+        )
+        self.pool = nn.AvgPool2d(kernel_size=2, stride=2, ceil_mode=True)
+
+    def forward(self, value: torch.Tensor) -> list[torch.Tensor]:
+        features: list[torch.Tensor] = []
+        for index, block in enumerate(self.blocks):
+            if index > 0:
+                value = self.pool(value)
+            value = block(value)
+            features.append(value)
+        return features
+
+
+class PaperFeatureFusionBlock(nn.Module):
+    """Teacher 1x1 fusion of the two equal-scale encoder streams."""
+
+    def __init__(self, channels: int, *, normalization: str) -> None:
+        super().__init__()
+        use_bias = normalization == "none"
+        self.projection = nn.Conv2d(
+            channels * 2, channels, kernel_size=1, bias=use_bias
+        )
+        self.normalization = _paper_normalization(normalization, channels)
+        self.activation = nn.ReLU(inplace=False)
+
+    def forward(self, first: torch.Tensor, second: torch.Tensor) -> torch.Tensor:
+        if first.shape != second.shape:
+            raise ValueError(
+                "Paper Teacher stream feature shapes differ: "
+                f"{tuple(first.shape)} and {tuple(second.shape)}"
+            )
+        return self.activation(
+            self.normalization(self.projection(torch.cat((first, second), dim=1)))
+        )
+
+
+class PaperAspp(nn.Module):
+    """Depthwise-separable ASPP for the paper-aligned bottleneck.
+
+    ASPP rates are not published. Rates 1, 2, and 4 are recorded engineering
+    choices and place the sigma=2 Student close to the reported 0.12M params.
+    """
+
+    def __init__(
+        self,
+        channels: int,
+        *,
+        dilation_rates: Sequence[int] = (1, 2, 4),
+        normalization: str = "none",
+    ) -> None:
+        super().__init__()
+        rates = tuple(int(value) for value in dilation_rates)
+        if not rates or any(value <= 0 for value in rates):
+            raise ValueError(f"Invalid paper ASPP dilation rates {rates}")
+        self.dilation_rates = rates
+        self.branches = nn.ModuleList(
+            PaperSeparableConvBlock(
+                channels,
+                channels,
+                dilation=rate,
+                normalization=normalization,
+            )
+            for rate in rates
+        )
+        use_bias = normalization == "none"
+        self.project = nn.Conv2d(
+            channels * len(rates), channels, kernel_size=1, bias=use_bias
+        )
+        self.normalization = _paper_normalization(normalization, channels)
+        self.activation = nn.ReLU(inplace=False)
+
+    def forward(self, value: torch.Tensor) -> torch.Tensor:
+        value = torch.cat([branch(value) for branch in self.branches], dim=1)
+        return self.activation(self.normalization(self.project(value)))
+
+
+class PaperAdditiveUpBlock(nn.Module):
+    """Bilinear upsampling, separable refinement, and additive skip."""
+
+    def __init__(
+        self,
+        input_channels: int,
+        skip_channels: int,
+        *,
+        normalization: str,
+    ) -> None:
+        super().__init__()
+        self.block = PaperSeparableConvBlock(
+            input_channels,
+            skip_channels,
+            normalization=normalization,
+        )
+        self.activation = nn.ReLU(inplace=False)
+
+    def forward(self, value: torch.Tensor, skip: torch.Tensor) -> torch.Tensor:
+        value = F.interpolate(
+            value,
+            size=skip.shape[-2:],
+            mode="bilinear",
+            align_corners=False,
+        )
+        value = self.block(value)
+        if value.shape != skip.shape:
+            raise ValueError(
+                f"Paper additive skip shapes differ: {tuple(value.shape)} and "
+                f"{tuple(skip.shape)}"
+            )
+        return self.activation(value + skip)
+
+
+class _PaperSsrUNetBase(nn.Module):
+    input_channels = 15
+    output_channels = 3
+    architecture = PAPER_ARCHITECTURE
+    activation_name = "relu"
+
+    def _initialize_paper_parameters(self) -> None:
+        for module in self.modules():
+            if isinstance(module, nn.Conv2d):
+                nn.init.kaiming_normal_(
+                    module.weight, mode="fan_out", nonlinearity="relu"
+                )
+                if module.bias is not None:
+                    nn.init.zeros_(module.bias)
+
+    def _validate_input(self, value: torch.Tensor) -> None:
+        if value.ndim != 4 or value.shape[1] != self.input_channels:
+            raise ValueError(
+                f"Expected [N,{self.input_channels},H,W], got {tuple(value.shape)}"
+            )
+
+    @property
+    def hidden_feature_channels(self) -> int:
+        return self.feature_channels[0]
+
+    @property
+    def parameter_count(self) -> int:
+        return sum(parameter.numel() for parameter in self.parameters())
+
+
+class PaperTeacherSsrUNet(_PaperSsrUNetBase):
+    """Paper-aligned dual-stream Teacher with sigma=16 channel scaling."""
+
+    def __init__(
+        self,
+        feature_channels: Sequence[int] = (64, 128, 256, 512, 1024),
+        *,
+        encoder_dilation: int = 2,
+        aspp_dilation_rates: Sequence[int] = (1, 2, 4),
+        normalization: str = "none",
+        output_mode: str = "direct",
+    ) -> None:
+        super().__init__()
+        features = tuple(int(value) for value in feature_channels)
+        if len(features) != 5:
+            raise ValueError("Paper Teacher requires exactly five levels")
+        if output_mode != "direct":
+            raise ValueError("Paper Teacher currently supports direct output only")
+        self.feature_channels = features
+        self.normalization_name = normalization
+        self.encoder_dilation = int(encoder_dilation)
+        self.output_mode = output_mode
+        self.radiance_history_encoder = PaperEncoder(
+            len(TEACHER_RADIANCE_HISTORY_CHANNELS),
+            features,
+            dilation=self.encoder_dilation,
+            normalization=normalization,
+        )
+        self.auxiliary_encoder = PaperEncoder(
+            len(TEACHER_AUXILIARY_CHANNELS),
+            features,
+            dilation=self.encoder_dilation,
+            normalization=normalization,
+        )
+        self.fusion_blocks = nn.ModuleList(
+            PaperFeatureFusionBlock(channels, normalization=normalization)
+            for channels in features
+        )
+        self.bottleneck = PaperAspp(
+            features[-1],
+            dilation_rates=aspp_dilation_rates,
+            normalization=normalization,
+        )
+        self.up_blocks = nn.ModuleList(
+            PaperAdditiveUpBlock(input_count, skip_count, normalization=normalization)
+            for input_count, skip_count in zip(
+                reversed(features[1:]), reversed(features[:-1])
+            )
+        )
+        self.output_head = nn.Conv2d(features[0], 3, kernel_size=1)
+        self._initialize_paper_parameters()
+
+    @staticmethod
+    def split_inputs(value: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        return torch.cat((value[:, 0:3], value[:, 9:15]), dim=1), value[:, 3:9]
+
+    def forward_with_features(
+        self, value: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        self._validate_input(value)
+        radiance, auxiliary = self.split_inputs(value)
+        radiance_features = self.radiance_history_encoder(radiance)
+        auxiliary_features = self.auxiliary_encoder(auxiliary)
+        fused = [
+            block(first, second)
+            for block, first, second in zip(
+                self.fusion_blocks, radiance_features, auxiliary_features
+            )
+        ]
+        decoder_feature = self.bottleneck(fused[-1])
+        for block, skip in zip(self.up_blocks, reversed(fused[:-1])):
+            decoder_feature = block(decoder_feature, skip)
+        return torch.sigmoid(self.output_head(decoder_feature)), decoder_feature
+
+    def forward(self, value: torch.Tensor) -> torch.Tensor:
+        return self.forward_with_features(value)[0]
+
+
+class PaperStudentSsrUNet(_PaperSsrUNetBase):
+    """Paper-aligned single-stream Student with sigma=2 channel scaling."""
+
+    output_mode = "direct"
+
+    def __init__(
+        self,
+        feature_channels: Sequence[int] = (8, 16, 32, 64, 128),
+        *,
+        encoder_dilation: int = 2,
+        aspp_dilation_rates: Sequence[int] = (1, 2, 4),
+        normalization: str = "none",
+    ) -> None:
+        super().__init__()
+        features = tuple(int(value) for value in feature_channels)
+        if len(features) != 5:
+            raise ValueError("Paper Student requires exactly five levels")
+        self.feature_channels = features
+        self.normalization_name = normalization
+        self.encoder_dilation = int(encoder_dilation)
+        self.encoder = PaperEncoder(
+            self.input_channels,
+            features,
+            dilation=self.encoder_dilation,
+            normalization=normalization,
+        )
+        self.bottleneck = PaperAspp(
+            features[-1],
+            dilation_rates=aspp_dilation_rates,
+            normalization=normalization,
+        )
+        self.up_blocks = nn.ModuleList(
+            PaperAdditiveUpBlock(input_count, skip_count, normalization=normalization)
+            for input_count, skip_count in zip(
+                reversed(features[1:]), reversed(features[:-1])
+            )
+        )
+        self.output_head = nn.Conv2d(features[0], 3, kernel_size=1)
+        self._initialize_paper_parameters()
+
+    def forward_with_features(
+        self, value: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        self._validate_input(value)
+        features = self.encoder(value)
+        decoder_feature = self.bottleneck(features[-1])
+        for block, skip in zip(self.up_blocks, reversed(features[:-1])):
+            decoder_feature = block(decoder_feature, skip)
+        return torch.sigmoid(self.output_head(decoder_feature)), decoder_feature
+
+    def forward(self, value: torch.Tensor) -> torch.Tensor:
+        return self.forward_with_features(value)[0]
+
+
 def create_baseline_unet(base_channels: int = 16) -> SsrUNet:
     """Construct the default five-level model with a scalable width."""
 
@@ -650,32 +1039,74 @@ def create_baseline_unet(base_channels: int = 16) -> SsrUNet:
 def create_teacher_unet(
     base_channels: int = 64,
     *,
+    architecture: str = LEGACY_ARCHITECTURE,
+    normalization: str | None = None,
     output_mode: str = "direct",
-) -> TeacherSsrUNet:
-    """Construct the paper's five-level dual-stream teacher model."""
+) -> TeacherSsrUNet | PaperTeacherSsrUNet:
+    """Construct a versioned five-level dual-stream Teacher."""
 
     if base_channels <= 0:
         raise ValueError("base_channels must be positive")
-    features = (
-        base_channels,
-        base_channels * 2,
-        base_channels * 4,
-        base_channels * 6,
-        base_channels * 8,
+    if architecture == LEGACY_ARCHITECTURE:
+        if normalization not in (None, "groupnorm"):
+            raise ValueError("Legacy Teacher normalization is fixed to groupnorm")
+        features = (
+            base_channels,
+            base_channels * 2,
+            base_channels * 4,
+            base_channels * 6,
+            base_channels * 8,
+        )
+        model = TeacherSsrUNet(feature_channels=features, output_mode=output_mode)
+        model.architecture = LEGACY_ARCHITECTURE
+        model.normalization_name = "groupnorm"
+        model.activation_name = "silu"
+        return model
+    if architecture == PAPER_ARCHITECTURE:
+        features = tuple(base_channels * (2**index) for index in range(5))
+        return PaperTeacherSsrUNet(
+            feature_channels=features,
+            normalization=normalization or "none",
+            output_mode=output_mode,
+        )
+    raise ValueError(
+        f"Unsupported Teacher architecture {architecture!r}; expected one of "
+        f"{SUPPORTED_ARCHITECTURES}"
     )
-    return TeacherSsrUNet(feature_channels=features, output_mode=output_mode)
 
 
-def create_student_unet(base_channels: int = 16) -> StudentSsrUNet:
-    """Construct the compact five-level shared-encoder student."""
+def create_student_unet(
+    base_channels: int = 16,
+    *,
+    architecture: str = LEGACY_ARCHITECTURE,
+    normalization: str | None = None,
+) -> StudentSsrUNet | PaperStudentSsrUNet:
+    """Construct a versioned five-level shared-encoder Student."""
 
     if base_channels <= 0:
         raise ValueError("base_channels must be positive")
-    features = (
-        base_channels,
-        base_channels * 2,
-        base_channels * 4,
-        base_channels * 6,
-        base_channels * 8,
+    if architecture == LEGACY_ARCHITECTURE:
+        if normalization not in (None, "groupnorm"):
+            raise ValueError("Legacy Student normalization is fixed to groupnorm")
+        features = (
+            base_channels,
+            base_channels * 2,
+            base_channels * 4,
+            base_channels * 6,
+            base_channels * 8,
+        )
+        model = StudentSsrUNet(feature_channels=features)
+        model.architecture = LEGACY_ARCHITECTURE
+        model.normalization_name = "groupnorm"
+        model.activation_name = "silu"
+        return model
+    if architecture == PAPER_ARCHITECTURE:
+        features = tuple(base_channels * (2**index) for index in range(5))
+        return PaperStudentSsrUNet(
+            feature_channels=features,
+            normalization=normalization or "none",
+        )
+    raise ValueError(
+        f"Unsupported Student architecture {architecture!r}; expected one of "
+        f"{SUPPORTED_ARCHITECTURES}"
     )
-    return StudentSsrUNet(feature_channels=features)

@@ -30,12 +30,17 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <limits>
 #include <random>
 #include <string_view>
 #include <utility>
+
+#include <stb/stb_image_write.h>
 
 #if WITH_CUDA
 #include "CudaPass.h"
@@ -141,6 +146,26 @@ struct SsrDatasetReadback {
     SsrDatasetRandomization randomization{};
     Array<SsrExportTensor>  tensors;
 };
+
+#if WITH_CUDA
+struct SsrNeuralSnapshotReadback {
+    std::filesystem::path output_directory;
+    uint2                 resolution;
+    uint2                 model_resolution;
+    uint64                frame_index = 0;
+    std::string           model_name;
+    bool                  history_valid = false;
+    bool                  ground_truth_available = false;
+    float                 display_intensity = 1.0f;
+    Array<byte>           model_input;
+    Array<byte>           model_output;
+    Array<byte>           scene_input;
+    Array<byte>           noisy_ssr;
+    Array<byte>           prediction;
+    Array<byte>           lobe;
+    Array<byte>           ground_truth;
+};
+#endif
 
 namespace {
 
@@ -364,6 +389,382 @@ void EnqueueSsrTextureReadback(
         std::format("Read Back SSR Dataset {}", tensor.name)
     );
 }
+
+#if WITH_CUDA
+float DecodeFloat16(std::uint16_t value) {
+    const std::uint32_t sign = static_cast<std::uint32_t>(value & 0x8000u) << 16u;
+    std::uint32_t exponent = (value >> 10u) & 0x1fu;
+    std::uint32_t mantissa = value & 0x03ffu;
+    std::uint32_t bits = 0;
+    if (exponent == 0u) {
+        if (mantissa == 0u) {
+            bits = sign;
+        } else {
+            exponent = 113u;
+            while ((mantissa & 0x0400u) == 0u) {
+                mantissa <<= 1u;
+                --exponent;
+            }
+            mantissa &= 0x03ffu;
+            bits = sign | (exponent << 23u) | (mantissa << 13u);
+        }
+    } else if (exponent == 31u) {
+        bits = sign | 0x7f800000u | (mantissa << 13u);
+    } else {
+        bits = sign | ((exponent + 112u) << 23u) | (mantissa << 13u);
+    }
+    float result = 0.0f;
+    std::memcpy(&result, &bits, sizeof(result));
+    return result;
+}
+
+unsigned char NeuralPreviewByte(std::uint16_t value) {
+    const float decoded = DecodeFloat16(value);
+    const float finite_value = std::isfinite(decoded) ? decoded : 0.0f;
+    return static_cast<unsigned char>(
+        std::lround(std::clamp(finite_value, 0.0f, 1.0f) * 255.0f)
+    );
+}
+
+void QueueSsrNeuralSnapshotExport(
+    RasterContext&          context,
+    RasterConfig&           config,
+    NeuralSsrTensorRTPass&  neural_pass,
+    const TextureWithHandle& scene_input,
+    uint64                  frame_index,
+    bool                    neural_runtime_ready
+) {
+    if (!config.ssr_neural_snapshot_requested) {
+        return;
+    }
+    config.ssr_neural_snapshot_requested = false;
+    if (!neural_runtime_ready || !config.ssr_neural_history_valid) {
+        config.ssr_neural_snapshot_status =
+            "Snapshot skipped: wait until Neural SSR history is valid";
+        return;
+    }
+
+    auto readback = MakeShared<SsrNeuralSnapshotReadback>();
+    readback->resolution = context.GetResolution();
+    readback->frame_index = frame_index;
+    readback->model_name = config.ssr_neural_model == 1 ? "teacher" : "student";
+    readback->history_valid = config.ssr_neural_history_valid;
+    readback->ground_truth_available = config.ssr_gt_is_ready;
+    readback->display_intensity = Max(config.ssr_display_intensity, 0.0f);
+    readback->output_directory =
+        ConfigManager::GetInstance().GetWorkspacePath()
+        / "saved" / "ssr_neural_snapshots"
+        / std::format("{}_{:06}", readback->model_name, frame_index);
+
+    std::string tensor_copy_error;
+    if (!neural_pass.CopyLastInferenceBuffers(
+            readback->model_input,
+            readback->model_output,
+            readback->model_resolution,
+            tensor_copy_error
+        )) {
+        config.ssr_neural_snapshot_status = std::format(
+            "Snapshot skipped: {}", tensor_copy_error
+        );
+        return;
+    }
+
+    const TextureWithHandle& prediction = context.textures.ssr_neural_prediction;
+    const TextureWithHandle& lobe = context.textures.ssr_lobe;
+    const TextureWithHandle& noisy_ssr = context.textures.ssr_radiance;
+    auto enqueue_texture = [&](const TextureWithHandle& texture, Array<byte>& bytes, std::string name) {
+        bytes.resize(texture.tex->GetMipByteSize(0));
+        context.cmd_list.CopyFrom(
+            texture.tex->GetView(),
+            std::span<byte>(bytes),
+            std::move(name)
+        );
+    };
+    enqueue_texture(scene_input, readback->scene_input, "Read Back Neural SSR Scene Input");
+    enqueue_texture(noisy_ssr, readback->noisy_ssr, "Read Back Neural SSR 1spp Radiance");
+    readback->prediction.resize(prediction.tex->GetMipByteSize(0));
+    readback->lobe.resize(lobe.tex->GetMipByteSize(0));
+    context.cmd_list.CopyFrom(
+        prediction.tex->GetView(),
+        std::span<byte>(readback->prediction),
+        "Read Back Neural SSR Prediction"
+    );
+    context.cmd_list.CopyFrom(
+        lobe.tex->GetView(),
+        std::span<byte>(readback->lobe),
+        "Read Back Neural SSR Lobe Mask"
+    );
+    if (readback->ground_truth_available) {
+        enqueue_texture(
+            context.textures.ssr_ground_truth,
+            readback->ground_truth,
+            "Read Back Neural SSR Ground Truth"
+        );
+    }
+
+    context.cmd_list.AddCallback([readback]() {
+        LambdaTask::Create([readback]() {
+            std::error_code error;
+            std::filesystem::create_directories(readback->output_directory, error);
+            if (error) {
+                LOG_ERROR(
+                    "Failed to create Neural SSR snapshot directory '{}': {}",
+                    readback->output_directory.generic_string(),
+                    error.message()
+                );
+                return;
+            }
+
+            const size_t pixel_count =
+                static_cast<size_t>(readback->resolution.x) * readback->resolution.y;
+            const size_t expected_bytes = pixel_count * 4u * sizeof(std::uint16_t);
+            const size_t model_pixel_count =
+                static_cast<size_t>(readback->model_resolution.x)
+                * readback->model_resolution.y;
+            if (
+                readback->scene_input.size() < expected_bytes
+                || readback->noisy_ssr.size() < expected_bytes
+                || readback->prediction.size() < expected_bytes
+                || readback->lobe.size() < expected_bytes
+                || readback->model_input.size()
+                    != model_pixel_count * 15u * sizeof(std::uint16_t)
+                || readback->model_output.size()
+                    != model_pixel_count * 3u * sizeof(std::uint16_t)
+                || (
+                    readback->ground_truth_available
+                    && readback->ground_truth.size() < expected_bytes
+                )
+            ) {
+                LOG_ERROR("Neural SSR snapshot readback has an unexpected byte size.");
+                return;
+            }
+
+            const auto* scene_half = reinterpret_cast<const std::uint16_t*>(
+                readback->scene_input.data()
+            );
+            const auto* noisy_half = reinterpret_cast<const std::uint16_t*>(
+                readback->noisy_ssr.data()
+            );
+            const auto* prediction_half = reinterpret_cast<const std::uint16_t*>(
+                readback->prediction.data()
+            );
+            const auto* lobe_half = reinterpret_cast<const std::uint16_t*>(
+                readback->lobe.data()
+            );
+            const auto* ground_truth_half = readback->ground_truth_available
+                ? reinterpret_cast<const std::uint16_t*>(readback->ground_truth.data())
+                : nullptr;
+            Array<unsigned char> raw_rgb(pixel_count * 3u);
+            Array<unsigned char> masked_rgb(pixel_count * 3u);
+            Array<unsigned char> noisy_rgb(pixel_count * 3u);
+            Array<unsigned char> composite_rgb(pixel_count * 3u);
+            Array<unsigned char> ground_truth_rgb;
+            if (readback->ground_truth_available) {
+                ground_truth_rgb.resize(pixel_count * 3u);
+            }
+            Array<float> reflection_hdr(pixel_count * 4u);
+            Array<float> composite_hdr(pixel_count * 4u);
+            auto unit_byte = [](float value) {
+                const float finite_value = std::isfinite(value) ? value : 0.0f;
+                return static_cast<unsigned char>(
+                    std::lround(std::clamp(finite_value, 0.0f, 1.0f) * 255.0f)
+                );
+            };
+            auto reinhard = [](float value) {
+                const float positive = std::isfinite(value) ? std::max(value, 0.0f) : 0.0f;
+                return positive / (positive + 1.0f);
+            };
+            for (size_t pixel = 0; pixel < pixel_count; ++pixel) {
+                bool reflective = false;
+                for (size_t channel = 0; channel < 4u; ++channel) {
+                    const float lobe_value = DecodeFloat16(lobe_half[pixel * 4u + channel]);
+                    reflective |= std::isfinite(lobe_value) && std::abs(lobe_value) > 1e-6f;
+                }
+                for (size_t channel = 0; channel < 3u; ++channel) {
+                    const float prediction_ldr = std::clamp(
+                        DecodeFloat16(prediction_half[pixel * 4u + channel]),
+                        0.0f,
+                        1.0f
+                    );
+                    const unsigned char value = unit_byte(prediction_ldr);
+                    raw_rgb[pixel * 3u + channel] = value;
+                    masked_rgb[pixel * 3u + channel] = reflective ? value : 0u;
+                    const float noisy_hdr =
+                        DecodeFloat16(noisy_half[pixel * 4u + channel]);
+                    const bool noisy_valid =
+                        DecodeFloat16(noisy_half[pixel * 4u + 3u]) > 0.5f;
+                    noisy_rgb[pixel * 3u + channel] = unit_byte(
+                        noisy_valid ? reinhard(noisy_hdr) : 0.0f
+                    );
+                    const float inverse_denominator = std::max(
+                        1.0f - prediction_ldr,
+                        1e-3f
+                    );
+                    const float decoded_reflection = reflective
+                        ? prediction_ldr / inverse_denominator
+                        : 0.0f;
+                    const float scene = std::max(
+                        DecodeFloat16(scene_half[pixel * 4u + channel]),
+                        0.0f
+                    );
+                    const float composite = std::min(
+                        scene + decoded_reflection * readback->display_intensity,
+                        65000.0f
+                    );
+                    reflection_hdr[pixel * 4u + channel] = decoded_reflection;
+                    composite_hdr[pixel * 4u + channel] = composite;
+                    composite_rgb[pixel * 3u + channel] = unit_byte(reinhard(composite));
+                    if (ground_truth_half != nullptr) {
+                        const bool target_valid =
+                            DecodeFloat16(ground_truth_half[pixel * 4u + 3u]) > 0.5f;
+                        const float target = DecodeFloat16(
+                            ground_truth_half[pixel * 4u + channel]
+                        );
+                        ground_truth_rgb[pixel * 3u + channel] = unit_byte(
+                            target_valid ? reinhard(target) : 0.0f
+                        );
+                    }
+                }
+                reflection_hdr[pixel * 4u + 3u] = reflective ? 1.0f : 0.0f;
+                composite_hdr[pixel * 4u + 3u] = 1.0f;
+            }
+
+            auto write_png = [&](const char* name, const Array<unsigned char>& rgb) {
+                const auto path = readback->output_directory / name;
+                stbi_write_png(
+                    path.string().c_str(),
+                    static_cast<int>(readback->resolution.x),
+                    static_cast<int>(readback->resolution.y),
+                    3,
+                    rgb.data(),
+                    static_cast<int>(readback->resolution.x * 3u)
+                );
+            };
+            write_png("prediction_raw.png", raw_rgb);
+            write_png("prediction_masked.png", masked_rgb);
+            write_png("noisy_ssr_reinhard.png", noisy_rgb);
+            write_png("neural_composite_reinhard.png", composite_rgb);
+            if (readback->ground_truth_available) {
+                write_png("ground_truth_reinhard.png", ground_truth_rgb);
+            }
+
+            auto write_bytes = [&](const char* name, const void* data, size_t size) {
+                std::ofstream binary(readback->output_directory / name, std::ios::binary);
+                binary.write(
+                    reinterpret_cast<const char*>(data),
+                    static_cast<std::streamsize>(size)
+                );
+            };
+            write_bytes(
+                "model_input_nchw16f.bin",
+                readback->model_input.data(),
+                readback->model_input.size()
+            );
+            write_bytes(
+                "model_output_nchw16f.bin",
+                readback->model_output.data(),
+                readback->model_output.size()
+            );
+            write_bytes(
+                "scene_input_rgba16f.bin",
+                readback->scene_input.data(),
+                readback->scene_input.size()
+            );
+            write_bytes(
+                "noisy_ssr_rgba16f.bin",
+                readback->noisy_ssr.data(),
+                readback->noisy_ssr.size()
+            );
+            write_bytes(
+                "prediction_rgba16f.bin",
+                readback->prediction.data(),
+                readback->prediction.size()
+            );
+            write_bytes(
+                "teacher_reflection_hdr_rgba32f.bin",
+                reflection_hdr.data(),
+                reflection_hdr.size() * sizeof(float)
+            );
+            write_bytes(
+                "neural_composite_hdr_rgba32f.bin",
+                composite_hdr.data(),
+                composite_hdr.size() * sizeof(float)
+            );
+            if (readback->ground_truth_available) {
+                write_bytes(
+                    "ground_truth_rgba16f.bin",
+                    readback->ground_truth.data(),
+                    readback->ground_truth.size()
+                );
+            }
+
+            static constexpr const char* channel_names[15] = {
+                "noisy_ssr_r", "noisy_ssr_g", "noisy_ssr_b",
+                "lobe_major_radius", "lobe_minor_radius",
+                "lobe_major_direction_x", "lobe_major_direction_y",
+                "edge_factor", "normalized_hit_distance",
+                "glossy_history_r", "glossy_history_g", "glossy_history_b",
+                "geometry_history_r", "geometry_history_g", "geometry_history_b",
+            };
+            const auto* model_input_half = reinterpret_cast<const std::uint16_t*>(
+                readback->model_input.data()
+            );
+
+            std::ofstream metadata(readback->output_directory / "metadata.json");
+            metadata << "{\n"
+                     << "  \"model\": \"" << readback->model_name << "\",\n"
+                     << "  \"frame_index\": " << readback->frame_index << ",\n"
+                     << "  \"width\": " << readback->resolution.x << ",\n"
+                     << "  \"height\": " << readback->resolution.y << ",\n"
+                     << "  \"model_width\": " << readback->model_resolution.x << ",\n"
+                     << "  \"model_height\": " << readback->model_resolution.y << ",\n"
+                     << "  \"history_valid\": "
+                     << (readback->history_valid ? "true" : "false") << ",\n"
+                     << "  \"ground_truth_available\": "
+                     << (readback->ground_truth_available ? "true" : "false") << ",\n"
+                     << "  \"display_intensity\": " << readback->display_intensity << ",\n"
+                     << "  \"layout\": \"HWC RGBA\",\n"
+                     << "  \"dtype\": \"float16\",\n"
+                     << "  \"color_space\": \"reinhard_ldr\",\n"
+                     << "  \"preview_contract\": \"clamp(prediction,0,1)*255\",\n"
+                     << "  \"model_input_layout\": \"NCHW float16\",\n"
+                     << "  \"model_input_channels\": [\n";
+            for (size_t channel = 0; channel < 15u; ++channel) {
+                float minimum = std::numeric_limits<float>::infinity();
+                float maximum = -std::numeric_limits<float>::infinity();
+                double sum = 0.0;
+                for (size_t pixel = 0; pixel < model_pixel_count; ++pixel) {
+                    const float value = DecodeFloat16(
+                        model_input_half[channel * model_pixel_count + pixel]
+                    );
+                    const float finite_value = std::isfinite(value) ? value : 0.0f;
+                    minimum = std::min(minimum, finite_value);
+                    maximum = std::max(maximum, finite_value);
+                    sum += finite_value;
+                }
+                metadata << "    {\"name\": \"" << channel_names[channel]
+                         << "\", \"minimum\": " << minimum
+                         << ", \"maximum\": " << maximum
+                         << ", \"mean\": " << (sum / model_pixel_count) << "}"
+                         << (channel + 1u < 15u ? "," : "") << "\n";
+            }
+            metadata << "  ],\n"
+                     << "  \"note\": \"Prediction is bilinearly upscaled from the ONNX model resolution; HDR binaries use HWC RGBA float32\"\n"
+                     << "}\n";
+            LOG_INFO(
+                "Exported Neural SSR snapshot to '{}'.",
+                readback->output_directory.generic_string()
+            );
+        }).Dispatch();
+    });
+
+    config.ssr_neural_snapshot_status = std::format(
+        "Queued snapshot: saved/ssr_neural_snapshots/{}_{:06}",
+        readback->model_name,
+        frame_index
+    );
+}
+#endif
 
 void EnqueueSsrInputReadbacks(RasterContext& context, const SharedPtr<SsrDatasetReadback>& readback) {
     EnqueueSsrTextureReadback(
@@ -1487,6 +1888,14 @@ bool RasterRenderer::RunSingle(const SharedPtr<EditorConfig> editor_config, cons
                 realtime_ssr_image
             );
         }
+        QueueSsrNeuralSnapshotExport(
+            raster_context,
+            raster_config,
+            *neural_ssr_tensor_rt_pass,
+            ssr_input_image,
+            time,
+            neural_runtime_ready
+        );
 #else
         raster_config.ssr_neural_model_ready = false;
         raster_config.ssr_neural_history_valid = false;
@@ -1610,6 +2019,16 @@ bool RasterRenderer::RunSingle(const SharedPtr<EditorConfig> editor_config, cons
 
         // - Tonemapping Pass
         processing_image = tonemapping_pass->Process(raster_context, raster_config, processing_image);
+
+#if WITH_CUDA
+        // The evaluation preview contract is already display-ready Reinhard
+        // LDR. Present the preview render target directly after the normal HDR
+        // postprocess chain so no scene composite, bloom, or tonemapping can
+        // alter the network colors.
+        if (neural_runtime_ready && raster_config.ssr_neural_view > 0) {
+            processing_image = raster_context.textures.ssr_neural_composite;
+        }
+#endif
 
         if (hooks.on_ui_combine_pass) {
             default_output_texture = hooks.on_ui_combine_pass(

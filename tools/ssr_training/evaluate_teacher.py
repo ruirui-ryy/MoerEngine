@@ -24,7 +24,12 @@ try:
         TemporalSmapeLoss,
         masked_l1_loss,
     )
-    from .model import create_student_unet, create_teacher_unet
+    from .model import (
+        checkpoint_architecture,
+        checkpoint_normalization,
+        create_student_unet,
+        create_teacher_unet,
+    )
     from .train_sequence_overfit import _save_frame_preview, _unroll_sequence
 except ImportError:
     from dataset import (  # type: ignore[no-redef]
@@ -39,7 +44,12 @@ except ImportError:
         TemporalSmapeLoss,
         masked_l1_loss,
     )
-    from model import create_student_unet, create_teacher_unet  # type: ignore[no-redef]
+    from model import (  # type: ignore[no-redef]
+        checkpoint_architecture,
+        checkpoint_normalization,
+        create_student_unet,
+        create_teacher_unet,
+    )
     from train_sequence_overfit import (  # type: ignore[no-redef]
         _save_frame_preview,
         _unroll_sequence,
@@ -601,15 +611,23 @@ def main() -> None:
         )
 
     output_mode = str(_checkpoint_argument(checkpoint, "output_mode", "direct"))
+    architecture = checkpoint_architecture(checkpoint)
+    normalization = checkpoint_normalization(checkpoint)
     if model_kind == "teacher":
         model = create_teacher_unet(
             int(checkpoint["base_channels"]),
+            architecture=architecture,
+            normalization=normalization,
             output_mode=output_mode,
         ).to(device)
     else:
         if output_mode != "direct":
             raise ValueError("Student checkpoints currently require direct output mode")
-        model = create_student_unet(int(checkpoint["base_channels"])).to(device)
+        model = create_student_unet(
+            int(checkpoint["base_channels"]),
+            architecture=architecture,
+            normalization=normalization,
+        ).to(device)
     model.load_state_dict(checkpoint["model_state_dict"])
     model.eval()
     spatial_loss = _create_spatial_loss(
@@ -966,6 +984,8 @@ def main() -> None:
             "temporal_weight": temporal_weight,
             "temporal_epsilon": temporal_epsilon,
             "output_mode": output_mode,
+            "architecture": architecture,
+            "normalization": normalization,
             "masked_l1_weight": float(
                 _checkpoint_argument(checkpoint, "masked_l1_weight", 0.0)
             ),

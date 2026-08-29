@@ -25,7 +25,11 @@ try:
         masked_feature_l2_loss,
     )
     from .model import (
+        SUPPORTED_ARCHITECTURES,
+        SUPPORTED_NORMALIZATIONS,
         StudentFeatureAlignment,
+        checkpoint_architecture,
+        checkpoint_normalization,
         create_student_unet,
         create_teacher_unet,
     )
@@ -54,7 +58,11 @@ except ImportError:
         masked_feature_l2_loss,
     )
     from model import (  # type: ignore[no-redef]
+        SUPPORTED_ARCHITECTURES,
+        SUPPORTED_NORMALIZATIONS,
         StudentFeatureAlignment,
+        checkpoint_architecture,
+        checkpoint_normalization,
         create_student_unet,
         create_teacher_unet,
     )
@@ -386,6 +394,8 @@ def _load_teacher(path: Path, device: torch.device) -> tuple[torch.nn.Module, di
     output_mode = str(checkpoint.get("arguments", {}).get("output_mode", "direct"))
     teacher = create_teacher_unet(
         int(checkpoint["base_channels"]),
+        architecture=checkpoint_architecture(checkpoint),
+        normalization=checkpoint_normalization(checkpoint),
         output_mode=output_mode,
     )
     teacher.load_state_dict(checkpoint["model_state_dict"])
@@ -434,7 +444,23 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--steps-per-epoch", type=int, default=0)
     parser.add_argument("--validation-steps", type=int, default=0)
-    parser.add_argument("--base-channels", type=int, default=16)
+    parser.add_argument(
+        "--base-channels",
+        type=int,
+        default=None,
+        help="Default: 16 for legacy, 8 for the paper Student",
+    )
+    parser.add_argument(
+        "--architecture",
+        choices=SUPPORTED_ARCHITECTURES,
+        default="paper",
+    )
+    parser.add_argument(
+        "--normalization",
+        choices=SUPPORTED_NORMALIZATIONS,
+        default=None,
+        help="Default: groupnorm for legacy, none for paper",
+    )
     parser.add_argument("--learning-rate", type=float, default=1e-4)
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--gradient-clip", type=float, default=1.0)
@@ -513,6 +539,8 @@ def _validate_arguments(arguments: argparse.Namespace) -> None:
     )
     if any(value < 0.0 for value in probabilities) or sum(probabilities) <= 0.0:
         raise ValueError("crop probabilities must be non-negative and sum above zero")
+    if arguments.architecture == "legacy" and arguments.normalization != "groupnorm":
+        raise ValueError("legacy architecture requires --normalization groupnorm")
 
 
 def _save_checkpoint(
@@ -537,6 +565,9 @@ def _save_checkpoint(
     torch.save(
         {
             "model": "student",
+            "architecture": student.architecture,
+            "normalization": student.normalization_name,
+            "activation": student.activation_name,
             "model_state_dict": student.state_dict(),
             "alignment_state_dict": alignment.state_dict(),
             "optimizer_state_dict": optimizer.state_dict(),
@@ -567,6 +598,12 @@ def _save_checkpoint(
 
 def main() -> None:
     arguments = parse_arguments()
+    if arguments.base_channels is None:
+        arguments.base_channels = 16 if arguments.architecture == "legacy" else 8
+    if arguments.normalization is None:
+        arguments.normalization = (
+            "groupnorm" if arguments.architecture == "legacy" else "none"
+        )
     _validate_arguments(arguments)
     random.seed(arguments.seed)
     np.random.seed(arguments.seed)
@@ -634,7 +671,11 @@ def main() -> None:
 
     teacher_path = arguments.teacher_checkpoint.resolve()
     teacher, teacher_checkpoint = _load_teacher(teacher_path, device)
-    student = create_student_unet(arguments.base_channels).to(device)
+    student = create_student_unet(
+        arguments.base_channels,
+        architecture=arguments.architecture,
+        normalization=arguments.normalization,
+    ).to(device)
     alignment = StudentFeatureAlignment(
         student.hidden_feature_channels,
         teacher.hidden_feature_channels,
@@ -653,6 +694,10 @@ def main() -> None:
         checkpoint = torch.load(arguments.resume, map_location=device, weights_only=False)
         if checkpoint.get("model") != "student" or int(checkpoint["base_channels"]) != arguments.base_channels:
             raise ValueError("Resume checkpoint does not match this Student architecture")
+        if checkpoint_architecture(checkpoint) != arguments.architecture:
+            raise ValueError("Resume checkpoint uses a different Student architecture")
+        if checkpoint_normalization(checkpoint) != arguments.normalization:
+            raise ValueError("Resume checkpoint uses a different normalization")
         if Path(checkpoint["teacher_checkpoint"]).resolve() != teacher_path:
             raise ValueError("Resume checkpoint was distilled from a different Teacher")
         student.load_state_dict(checkpoint["model_state_dict"])

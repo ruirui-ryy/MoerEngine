@@ -12,6 +12,13 @@ add_library(Moer::scripting ALIAS ${target_name})
 
 target_compile_definitions(${target_name} PRIVATE SCRIPTING_MODULE_SHARED_LIB)
 
+# pybind11 expands this translation unit into enough COMDAT sections to exceed
+# COFF's default section-count limit in Debug builds. Keep the larger object
+# format scoped to the scripting module instead of enabling it project-wide.
+if (MSVC)
+    target_compile_options(${target_name} PRIVATE /bigobj)
+endif()
+
 # The bundled Python runtime is a release build. In a clang-cl Debug build,
 # pybind11 temporarily removes _DEBUG while including Python.h; with some
 # MSVC STL/UCRT combinations this leaves the debug STL assertion path without

@@ -24,7 +24,13 @@ try:
         is_recurrent_sequence_directory,
     )
     from .losses import MaskedL1Loss, PaperSpatialLoss, TemporalSmapeLoss
-    from .model import create_teacher_unet
+    from .model import (
+        SUPPORTED_ARCHITECTURES,
+        SUPPORTED_NORMALIZATIONS,
+        checkpoint_architecture,
+        checkpoint_normalization,
+        create_teacher_unet,
+    )
     from .train_sequence_overfit import _unroll_sequence
 except ImportError:
     from augmentation import AugmentedSsrSequenceDataset  # type: ignore[no-redef]
@@ -39,7 +45,13 @@ except ImportError:
         PaperSpatialLoss,
         TemporalSmapeLoss,
     )
-    from model import create_teacher_unet  # type: ignore[no-redef]
+    from model import (  # type: ignore[no-redef]
+        SUPPORTED_ARCHITECTURES,
+        SUPPORTED_NORMALIZATIONS,
+        checkpoint_architecture,
+        checkpoint_normalization,
+        create_teacher_unet,
+    )
     from train_sequence_overfit import _unroll_sequence  # type: ignore[no-redef]
 
 
@@ -252,6 +264,7 @@ def _run_epoch(
     gradient_clip: float,
     maximum_steps: int,
     amp_enabled: bool,
+    history_dropout_probability: float,
     sequence_groups: dict[str, str],
     sequence_paths: dict[str, str],
 ) -> tuple[dict[str, Any], int]:
@@ -298,6 +311,9 @@ def _run_epoch(
                     sample,
                     spatial_weight=spatial_weight,
                     temporal_weight=temporal_weight,
+                    history_dropout_probability=(
+                        history_dropout_probability if is_training else 0.0
+                    ),
                 )
                 loss_values = result[:5]
 
@@ -423,6 +439,9 @@ def _save_checkpoint(
             "global_step": global_step,
             "best_validation_loss": best_validation_loss,
             "model": "teacher",
+            "architecture": model.architecture,
+            "normalization": model.normalization_name,
+            "activation": model.activation_name,
             "base_channels": base_channels,
             "feature_channels": list(model.feature_channels),
             "hidden_feature_channels": model.hidden_feature_channels,
@@ -498,6 +517,17 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--steps-per-epoch", type=int, default=0)
     parser.add_argument("--validation-steps", type=int, default=0)
     parser.add_argument("--base-channels", type=int, default=64)
+    parser.add_argument(
+        "--architecture",
+        choices=SUPPORTED_ARCHITECTURES,
+        default="paper",
+    )
+    parser.add_argument(
+        "--normalization",
+        choices=SUPPORTED_NORMALIZATIONS,
+        default=None,
+        help="Default: groupnorm for legacy, none for paper",
+    )
     parser.add_argument("--learning-rate", type=float, default=1e-4)
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--gradient-clip", type=float, default=1.0)
@@ -547,6 +577,15 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--spatial-weight", type=float, default=0.9)
     parser.add_argument("--temporal-weight", type=float, default=0.1)
     parser.add_argument("--temporal-epsilon", type=float, default=1e-3)
+    parser.add_argument(
+        "--history-dropout-probability",
+        type=float,
+        default=0.0,
+        help=(
+            "Per-clip-frame probability of clearing both recurrent histories "
+            "during training; validation always uses intact recurrence"
+        ),
+    )
     parser.add_argument("--horizontal-flip-probability", type=float, default=0.5)
     parser.add_argument("--vertical-flip-probability", type=float, default=0.5)
     parser.add_argument("--no-rotation", action="store_true")
@@ -642,14 +681,24 @@ def _validate_arguments(arguments: argparse.Namespace) -> None:
         raise ValueError("at least one paper spatial component must be enabled")
     if arguments.temporal_epsilon <= 0.0:
         raise ValueError("temporal-epsilon must be positive")
+    if not 0.0 <= arguments.history_dropout_probability <= 1.0:
+        raise ValueError("history-dropout-probability must be in [0,1]")
     if arguments.vgg_weights is not None and not arguments.vgg_weights.is_file():
         raise FileNotFoundError(arguments.vgg_weights)
     if arguments.resume is not None and not arguments.resume.is_file():
         raise FileNotFoundError(arguments.resume)
+    if arguments.architecture == "legacy" and arguments.normalization != "groupnorm":
+        raise ValueError("legacy architecture requires --normalization groupnorm")
+    if arguments.architecture == "paper" and arguments.output_mode != "direct":
+        raise ValueError("paper architecture currently requires --output-mode direct")
 
 
 def main() -> None:
     arguments = parse_arguments()
+    if arguments.normalization is None:
+        arguments.normalization = (
+            "groupnorm" if arguments.architecture == "legacy" else "none"
+        )
     _validate_arguments(arguments)
     random.seed(arguments.seed)
     np.random.seed(arguments.seed)
@@ -765,6 +814,8 @@ def main() -> None:
 
     model = create_teacher_unet(
         arguments.base_channels,
+        architecture=arguments.architecture,
+        normalization=arguments.normalization,
         output_mode=arguments.output_mode,
     ).to(device)
     spatial_loss, temporal_loss = _create_loss_functions(arguments, device)
@@ -781,6 +832,16 @@ def main() -> None:
         checkpoint = torch.load(arguments.resume, map_location=device, weights_only=False)
         if checkpoint.get("model") != "teacher":
             raise ValueError("Resume checkpoint is not a teacher model")
+        if checkpoint_architecture(checkpoint) != arguments.architecture:
+            raise ValueError(
+                "Resume architecture does not match --architecture: "
+                f"{checkpoint_architecture(checkpoint)} vs {arguments.architecture}"
+            )
+        if checkpoint_normalization(checkpoint) != arguments.normalization:
+            raise ValueError(
+                "Resume normalization does not match --normalization: "
+                f"{checkpoint_normalization(checkpoint)} vs {arguments.normalization}"
+            )
         if int(checkpoint["base_channels"]) != arguments.base_channels:
             raise ValueError(
                 "Resume base width does not match --base-channels: "
@@ -899,6 +960,7 @@ def main() -> None:
             gradient_clip=arguments.gradient_clip,
             maximum_steps=arguments.steps_per_epoch,
             amp_enabled=amp_enabled,
+            history_dropout_probability=arguments.history_dropout_probability,
             sequence_groups=train_sequence_groups,
             sequence_paths=train_sequence_paths,
         )
@@ -918,6 +980,7 @@ def main() -> None:
                 gradient_clip=arguments.gradient_clip,
                 maximum_steps=arguments.validation_steps,
                 amp_enabled=amp_enabled,
+                history_dropout_probability=0.0,
                 sequence_groups=validation_sequence_groups,
                 sequence_paths=validation_sequence_paths,
             )

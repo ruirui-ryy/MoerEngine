@@ -197,37 +197,42 @@ feedback from previous network outputs.
 This model verifies the data and optimization pipeline and later serves as the
 structural starting point for the compact student.
 
-## Dual-stream teacher model
+## Versioned Teacher and Student architectures
 
-`TeacherSsrUNet` implements the paper's five-level teacher architecture:
+Checkpoints record `architecture=legacy|paper`. Unversioned checkpoints are
+loaded as `legacy`, so existing trained weights remain compatible.
+
+`PaperTeacherSsrUNet` implements the public five-level Teacher specification:
 
 - a 9-channel radiance/history stream containing noisy SSR and both warped
   historical predictions;
 - a separate 6-channel auxiliary stream containing projected lobe, edge
   factor, and normalized hit distance;
-- dilated convolution blocks in both encoders;
+- MobileNet-style depthwise `3x3` plus pointwise `1x1` blocks and average-pool
+  downsampling in both encoders;
 - one `1x1` feature-fusion block at every scale;
-- an ASPP bottleneck with parallel dilation rates `1, 2, 4, 8`;
-- fused U-Net skips and a 3-channel sigmoid output;
+- a three-branch ASPP bottleneck;
+- bilinear upsampling, additive U-Net skips, and a 3-channel sigmoid output;
 - `forward_with_features()` returning both the image and final decoder feature
   `Z_T` required by the later distillation loss.
 
-The paper specifies the dual streams, five levels, dilated encoder, ASPP,
-scale-wise `1x1` fusion, and a 64-channel final teacher feature. It does not
-publish exact dilation rates or the complete channel table. The defaults above
-are therefore recorded implementation choices. `create_teacher_unet()` uses a
-base width of 64 and contains about 39.9 million parameters.
+The published channel rule is `4s, 8s, 16s, 32s, 64s`: Teacher `s=16` gives
+`64, 128, 256, 512, 1024`, and Student `s=2` gives `8, 16, 32, 64, 128`.
+The implemented models contain 11.26M and 0.129M parameters, respectively,
+close to the reported 10.51M and 0.12M. The paper does not disclose
+normalization, activation, exact encoder dilation, or ASPP branch rates; the
+recorded defaults are no normalization, ReLU, encoder dilation 2, and ASPP
+rates 1/2/4. These are explicit reproduction choices, not author-confirmed
+details. Run `profile_model.py --architecture paper` to record parameter and
+convolution-operation estimates.
 
-## Compact student model
+`PaperStudentSsrUNet` uses the same decoder pattern and recurrent feedback but
+replaces the Teacher's dual encoder with one shared 15-channel encoder.
+`forward_with_features()` exposes the final decoder feature `Z_S`.
 
-`StudentSsrUNet` follows the paper's deployment architecture: one shared
-15-channel encoder replaces the Teacher's two branches, while five levels,
-dilated encoder blocks, ASPP, U-Net skips, and recurrent output feedback are
-retained. `forward_with_features()` exposes its final decoder feature `Z_S`.
-The default base width is 16 (`16, 32, 64, 96, 128`), giving 1,689,331
-inference parameters versus 9,974,179 in the current base-32 Teacher. The paper
-does not publish its exact Student channel table, so this width is a recorded
-implementation choice rather than a claimed author configuration.
+The old GroupNorm/SiLU, stride-convolution, concatenated-skip models remain
+available as `--architecture legacy`. They are retained for checkpoint
+compatibility and must not be described as the paper-exact configuration.
 
 `StudentFeatureAlignment` implements the learnable linear `T_align` as a
 per-pixel `1x1` convolution from `Z_S` channels to `Z_T` channels. It exists
@@ -553,6 +558,8 @@ fields, and their validity masks, preserving recurrent sampling exactly.
 ```powershell
 python tools/ssr_training/train_teacher.py `
     target/bin/Debug/saved/ssr_dataset `
+    --architecture paper `
+    --normalization none `
     --epochs 100 `
     --clip-length 10 `
     --crop-size 256 `
@@ -677,9 +684,11 @@ python tools/ssr_training/train_student.py `
     D:\Datasets\MoerSSR\v2\pilot_train `
     --teacher-checkpoint D:\Datasets\MoerSSR\models\teacher_v2_base32_paper\teacher_best.pt `
     --validation-root D:\Datasets\MoerSSR\v2\pilot_validation `
-    --output-directory D:\Datasets\MoerSSR\models\student_v2_base16_kd `
+    --output-directory D:\Datasets\MoerSSR\models\student_v2_paper_kd `
     --epochs 400 `
-    --base-channels 16 `
+    --architecture paper `
+    --normalization none `
+    --base-channels 8 `
     --batch-size 1 `
     --num-workers 4 `
     --amp `
@@ -737,6 +746,52 @@ masked L1 for both the network prediction and raw noisy SSR. The
 `masked_l1_improvement_ratio` is positive only when the Teacher improves on
 the renderer input. Training-sequence overlap is detected and reported so a
 training-set score is not mistaken for independent validation performance.
+
+## Teacher color and history diagnostics
+
+`diagnose_teacher_color.py` is a read-only diagnostic for color collapse. It
+runs the same deterministic clip with normal recurrent feedback, both histories
+cleared, either history cleared, a stale first-frame prediction, and a prediction
+from another sequence. It reports masked prediction-to-GT L1,
+prediction-to-history L1 on valid history pixels, luminance/chroma retention,
+hue cosine, and hue concentration per frame and in aggregate.
+
+The same command also replaces only the first frame's current radiance with
+pure red, green, and blue fields at several Reinhard-domain energy levels. It
+records output RGB/chroma and activations immediately before and after the first
+radiance-stream GroupNorm. Geometry and history remain identical, so this probe
+separates RGB/energy sensitivity from temporal feedback.
+
+```powershell
+python tools/ssr_training/diagnose_teacher_color.py `
+    D:\Datasets\MoerSSR\models\teacher_sponza_only_base32\teacher_best.pt `
+    D:\Datasets\MoerSSR\v2\pilot_validation\sponza `
+    --maximum-clips 1 `
+    --device cuda
+```
+
+For an isolated Sponza reproduction, point both roots at the Sponza subsets:
+
+```powershell
+python tools/ssr_training/train_teacher.py `
+    D:\Datasets\MoerSSR\v2\pilot_train\sponza `
+    --validation-root D:\Datasets\MoerSSR\v2\pilot_validation\sponza `
+    --output-directory target\ssr_teacher_sponza_paper `
+    --architecture paper `
+    --normalization none `
+    --base-channels 64 `
+    --epochs 100 --clip-length 10 --crop-size 256 `
+    --spatial-loss paper --amp --device cuda
+```
+
+The equivalent complete Windows workflow is packaged as
+`train_sponza_paper_full.ps1`. It consumes every training and validation clip,
+automatically resumes `teacher_latest.pt`, and evaluates `teacher_best.pt` when
+training finishes.
+
+The default output is `<checkpoint-directory>/color_diagnostics/summary.json`.
+Use `--clip-index N` to reproduce a particular deterministic clip and
+`--output PATH` to keep multiple controlled runs side by side.
 
 ## Export the Student to ONNX
 
@@ -801,6 +856,27 @@ caches the resulting engine under `asset/ai/tensorrt_cache`; this can take
 several minutes.
 
 In the editor, enable realtime SSR and then `Enable Neural SSR (TensorRT)`.
+Use `Neural Model` to switch between the distilled Student and the Sponza
+paper Teacher. The Teacher asset is exported as
+`asset/ai/onnx_models/neural_ssr_teacher_color_960x540.onnx`, with
+`neural_ssr_teacher_960x540.onnx` retained as the automatic baseline fallback;
+changing the selection resets recurrent history and builds or loads the
+corresponding TensorRT cache.
+Use `Neural View -> Prediction Raw (evaluation LDR)` to present the network
+tensor directly after the HDR postprocess chain. This view uses the same
+`clamp(prediction, 0, 1)` display contract as the Python evaluation previews
+and is unaffected by reflection display intensity, scene compositing, bloom,
+or tonemapping. `Prediction Masked` additionally clears pixels outside the SSR
+lobe mask.
+
+`Export Neural Snapshot` writes the actual FP16 TensorRT input/output at model
+resolution, the full-resolution 1spp SSR and scene input, raw and masked
+Teacher LDR previews, inverse-Reinhard Teacher HDR, pre-tonemap neural
+composite, and GT when it is ready. Per-channel input ranges are recorded in
+metadata below
+`saved/ssr_neural_snapshots/<model>_<frame>/`. Wait until recurrent history is
+reported as valid before exporting. FP16 binaries retain renderer/TensorRT
+values exactly; derived HDR reflection/composite binaries use HWC RGBA float32.
 The status line reports missing models, shape mismatches, initialization, or a
 valid recurrent history. `Reload Neural Model` discards both the TensorRT model
 and recurrent history. Neural inference is deliberately paused for sequence
@@ -817,3 +893,20 @@ adding the upscaled prediction to the pre-SSR HDR image. This first integration
 is FP16, NVIDIA-only, and intentionally uses a synchronous
 Vulkan/CUDA handoff for correctness; INT8, dynamic shapes, asynchronous
 overlap, learned upsampling, and mobile deployment remain future work.
+
+## Sponza color-fidelity 960x540 Teacher
+
+`train_sponza_color_960.ps1` trains the paper base-64 Teacher with 2x
+deployment-scale simulation, energy/chroma-stratified crops, RGB/chroma/hue
+constraints, and recurrent-history dropout. Checkpoints live under
+`D:/Datasets/MoerSSR/models` so engine cleanup cannot remove them. After
+training, the script evaluates the best checkpoint and exports the fixed
+`[1,15,540,960] -> [1,3,540,960]` ONNX automatically:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File `
+    tools/ssr_training/train_sponza_color_960.ps1
+```
+
+The script resumes `teacher_latest.pt` by default. Pass `-NoResume` only when
+an intentionally fresh run is required.

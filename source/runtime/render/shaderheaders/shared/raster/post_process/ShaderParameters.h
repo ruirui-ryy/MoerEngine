@@ -252,13 +252,14 @@ struct SsrReuseCompositeParam {
 struct SsrNeuralCompositeParam {
     float display_intensity;
     float inverse_reinhard_epsilon;
+    uint  preview_mode;
 };
 
 #ifdef __cplusplus
 static_assert(sizeof(SsrReuseMatrixData) == 128);
 static_assert(sizeof(SsrReuseParam) == 40);
 static_assert(sizeof(SsrReuseCompositeParam) == 4);
-static_assert(sizeof(SsrNeuralCompositeParam) == 8);
+static_assert(sizeof(SsrNeuralCompositeParam) == 12);
 #endif
 
 struct SsrGroundTruthParam {

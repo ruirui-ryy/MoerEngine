@@ -906,6 +906,10 @@ __global__ void PackNeuralSsrInput_Kernel(
 
     const bool glossy_valid = history_valid && isfinite(glossy.w) && glossy.w > 0.5f;
     const bool geometry_valid = history_valid && isfinite(geometry.w) && geometry.w > 0.5f;
+    // With Neural SSR enabled these textures are warped samples of the
+    // previous network prediction, which is already Reinhard-LDR. This is the
+    // same recurrent contract used by build_recurrent_input during training;
+    // applying Reinhard again would darken and blur temporal feedback.
     channels[9]  = glossy_valid ? finite_or_zero(glossy.x) : 0.0f;
     channels[10] = glossy_valid ? finite_or_zero(glossy.y) : 0.0f;
     channels[11] = glossy_valid ? finite_or_zero(glossy.z) : 0.0f;

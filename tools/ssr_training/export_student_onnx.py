@@ -15,10 +15,20 @@ from torch import nn
 
 try:
     from .dataset import INPUT_CHANNEL_NAMES
-    from .model import StudentSsrUNet, create_student_unet
+    from .model import (
+        checkpoint_architecture,
+        checkpoint_normalization,
+        create_teacher_unet,
+        create_student_unet,
+    )
 except ImportError:
     from dataset import INPUT_CHANNEL_NAMES  # type: ignore[no-redef]
-    from model import StudentSsrUNet, create_student_unet  # type: ignore[no-redef]
+    from model import (  # type: ignore[no-redef]
+        checkpoint_architecture,
+        checkpoint_normalization,
+        create_teacher_unet,
+        create_student_unet,
+    )
 
 
 EXPORT_CONTRACT = "moer_neural_ssr_student_onnx_v1"
@@ -37,7 +47,7 @@ def _sha256(path: Path) -> str:
 def _load_student_checkpoint(
     checkpoint_path: Path,
     device: torch.device,
-) -> tuple[StudentSsrUNet, dict[str, Any]]:
+) -> tuple[nn.Module, dict[str, Any]]:
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
     if checkpoint.get("model") != "student":
         raise ValueError(f"Checkpoint is not a Student: {checkpoint_path}")
@@ -49,7 +59,38 @@ def _load_student_checkpoint(
             f"Student deployment currently requires direct output mode, got {output_mode!r}"
         )
     base_channels = int(checkpoint["base_channels"])
-    model = create_student_unet(base_channels)
+    model = create_student_unet(
+        base_channels,
+        architecture=checkpoint_architecture(checkpoint),
+        normalization=checkpoint_normalization(checkpoint),
+    )
+    model.load_state_dict(checkpoint["model_state_dict"], strict=True)
+    model.eval().requires_grad_(False).to(device)
+    return model, checkpoint
+
+
+def _load_deployment_checkpoint(
+    checkpoint_path: Path,
+    device: torch.device,
+) -> tuple[nn.Module, dict[str, Any]]:
+    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    model_kind = str(checkpoint.get("model", ""))
+    if model_kind not in ("student", "teacher"):
+        raise ValueError(f"Checkpoint is not a Student or Teacher: {checkpoint_path}")
+    if tuple(checkpoint.get("input_channel_names", ())) != INPUT_CHANNEL_NAMES:
+        raise ValueError("Checkpoint input channels do not match the deployment contract")
+    output_mode = str(checkpoint.get("arguments", {}).get("output_mode", "direct"))
+    if output_mode != "direct":
+        raise ValueError(
+            f"Neural SSR deployment requires direct output mode, got {output_mode!r}"
+        )
+    base_channels = int(checkpoint["base_channels"])
+    factory = create_student_unet if model_kind == "student" else create_teacher_unet
+    model = factory(
+        base_channels,
+        architecture=checkpoint_architecture(checkpoint),
+        normalization=checkpoint_normalization(checkpoint),
+    )
     model.load_state_dict(checkpoint["model_state_dict"], strict=True)
     model.eval().requires_grad_(False).to(device)
     return model, checkpoint
@@ -64,9 +105,12 @@ def _make_validation_input(
 ) -> torch.Tensor:
     generator = torch.Generator(device="cpu").manual_seed(seed)
     value = torch.rand((1, len(INPUT_CHANNEL_NAMES), height, width), generator=generator)
-    # Projected major direction uses signed XY. All remaining exported
-    # auxiliary features and Reinhard radiance/history channels use [0,1].
+    # Projected radii and edge factor are clamped to [0,2] by Ssr.hlsl.
+    # Projected major direction uses signed XY; hit distance and all
+    # Reinhard radiance/history channels use [0,1].
+    value[:, 3:5] *= 2.0
     value[:, 5:7] = value[:, 5:7] * 2.0 - 1.0
+    value[:, 7:8] *= 2.0
     return value.to(device)
 
 
@@ -83,7 +127,7 @@ def _require_onnx() -> Any:
 
 def _validate_with_onnxruntime(
     onnx_path: Path,
-    model: StudentSsrUNet,
+    model: nn.Module,
     height: int,
     width: int,
     *,
@@ -151,15 +195,16 @@ def _build_manifest(
     checkpoint_path: Path,
     onnx_path: Path,
     checkpoint: dict[str, Any],
-    model: StudentSsrUNet,
+    model: nn.Module,
     height: int,
     width: int,
     opset: int,
     validation: dict[str, Any] | None,
 ) -> dict[str, Any]:
+    model_kind = str(checkpoint.get("model", "student"))
     return {
-        "contract": EXPORT_CONTRACT,
-        "model": "student",
+        "contract": f"moer_neural_ssr_{model_kind}_onnx_v1",
+        "model": model_kind,
         "checkpoint": {
             "path": str(checkpoint_path),
             "sha256": _sha256(checkpoint_path),
@@ -170,6 +215,9 @@ def _build_manifest(
             ),
         },
         "network": {
+            "architecture": model.architecture,
+            "normalization": model.normalization_name,
+            "activation": model.activation_name,
             "base_channels": int(checkpoint["base_channels"]),
             "feature_channels": list(model.feature_channels),
             "parameter_count": model.parameter_count,
@@ -190,11 +238,13 @@ def _build_manifest(
             "shape": [1, len(INPUT_CHANNEL_NAMES), height, width],
             "channel_names": list(INPUT_CHANNEL_NAMES),
             "radiance_encoding": "reinhard_ldr_x_over_one_plus_x",
+            "lobe_radius_range": [0.0, 2.0],
             "lobe_direction_range": [-1.0, 1.0],
-            "other_auxiliary_range": [0.0, 1.0],
+            "edge_factor_range": [0.0, 2.0],
+            "normalized_hit_distance_range": [0.0, 1.0],
             "history_contract": (
                 "glossy and geometry histories are externally warped previous "
-                "Student predictions in Reinhard LDR"
+                f"{model_kind.title()} predictions in Reinhard LDR"
             ),
         },
         "output": {
@@ -264,7 +314,7 @@ def export_student_onnx(
             {
                 "moer_contract": EXPORT_CONTRACT,
                 "moer_input_channels": json.dumps(list(INPUT_CHANNEL_NAMES)),
-                "moer_input_encoding": "reinhard_ldr_and_normalized_auxiliary",
+                "moer_input_encoding": "reinhard_ldr_and_renderer_auxiliary_ranges",
                 "moer_output_encoding": "reinhard_ldr",
                 "moer_fixed_shape": json.dumps([1, 15, height, width]),
             },
@@ -286,6 +336,96 @@ def export_student_onnx(
         temporary_path.replace(output_path)
     finally:
         temporary_path.unlink(missing_ok=True)
+    manifest = _build_manifest(
+        checkpoint_path,
+        output_path,
+        checkpoint,
+        model,
+        height,
+        width,
+        opset,
+        validation,
+    )
+    manifest_path = output_path.with_suffix(output_path.suffix + ".json")
+    with manifest_path.open("w", encoding="utf-8") as stream:
+        json.dump(manifest, stream, ensure_ascii=False, indent=2, allow_nan=False)
+        stream.write("\n")
+    return manifest_path
+
+
+def export_deployment_onnx(
+    checkpoint_path: Path,
+    output_path: Path,
+    *,
+    height: int,
+    width: int,
+    opset: int = 17,
+    device: torch.device = torch.device("cpu"),
+    seed: int = 17,
+    validate_runtime: bool = True,
+    absolute_tolerance: float = 5e-4,
+) -> Path:
+    """Export either a Teacher or Student with the shared runtime contract."""
+    if height <= 0 or width <= 0:
+        raise ValueError("Export height and width must be positive")
+    if opset < 17:
+        raise ValueError("The deployment exporter requires ONNX opset 17 or newer")
+    onnx = _require_onnx()
+    checkpoint_path = checkpoint_path.resolve()
+    output_path = output_path.resolve()
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = output_path.with_name(output_path.name + ".exporting")
+    temporary_path.unlink(missing_ok=True)
+    model, checkpoint = _load_deployment_checkpoint(checkpoint_path, device)
+    example = _make_validation_input(height, width, seed=seed, device=device)
+
+    try:
+        with torch.inference_mode(), warnings.catch_warnings():
+            warnings.filterwarnings("ignore", category=torch.jit.TracerWarning)
+            warnings.filterwarnings(
+                "ignore", category=DeprecationWarning, module=r"torch\.onnx\..*"
+            )
+            torch.onnx.export(
+                model,
+                (example,),
+                temporary_path,
+                input_names=[INPUT_NAME],
+                output_names=[OUTPUT_NAME],
+                opset_version=opset,
+                export_params=True,
+                do_constant_folding=True,
+                dynamo=False,
+            )
+        exported = onnx.load(str(temporary_path))
+        model_kind = str(checkpoint["model"])
+        onnx.helper.set_model_props(
+            exported,
+            {
+                "moer_contract": f"moer_neural_ssr_{model_kind}_onnx_v1",
+                "moer_model": model_kind,
+                "moer_input_channels": json.dumps(list(INPUT_CHANNEL_NAMES)),
+                "moer_input_encoding": "reinhard_ldr_and_renderer_auxiliary_ranges",
+                "moer_output_encoding": "reinhard_ldr",
+                "moer_fixed_shape": json.dumps([1, 15, height, width]),
+            },
+        )
+        onnx.save(exported, str(temporary_path))
+        onnx.checker.check_model(exported)
+        validation = None
+        if validate_runtime:
+            validation = _validate_with_onnxruntime(
+                temporary_path,
+                model,
+                height,
+                width,
+                seed=seed + 1,
+                device=device,
+                absolute_tolerance=absolute_tolerance,
+            )
+        temporary_path.replace(output_path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
+
     manifest = _build_manifest(
         checkpoint_path,
         output_path,

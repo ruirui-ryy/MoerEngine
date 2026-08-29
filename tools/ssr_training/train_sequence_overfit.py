@@ -28,7 +28,12 @@ try:
         discover_sequence_directories,
     )
     from .losses import MaskedL1Loss, PaperSpatialLoss, TemporalSmapeLoss
-    from .model import create_baseline_unet, create_teacher_unet
+    from .model import (
+        SUPPORTED_ARCHITECTURES,
+        SUPPORTED_NORMALIZATIONS,
+        create_baseline_unet,
+        create_teacher_unet,
+    )
 except ImportError:
     from dataset import (  # type: ignore[no-redef]
         INPUT_CHANNEL_NAMES,
@@ -42,6 +47,8 @@ except ImportError:
         TemporalSmapeLoss,
     )
     from model import (  # type: ignore[no-redef]
+        SUPPORTED_ARCHITECTURES,
+        SUPPORTED_NORMALIZATIONS,
         create_baseline_unet,
         create_teacher_unet,
     )
@@ -122,6 +129,7 @@ def _unroll_sequence(
     *,
     spatial_weight: float,
     temporal_weight: float,
+    history_dropout_probability: float = 0.0,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -154,6 +162,8 @@ def _unroll_sequence(
             f"got {tuple(current.shape)}"
         )
     batch_size, frame_count, _, height, width = current.shape
+    if not 0.0 <= history_dropout_probability <= 1.0:
+        raise ValueError("history_dropout_probability must be in [0,1]")
 
     previous_prediction = torch.zeros(
         (batch_size, 3, height, width),
@@ -174,6 +184,20 @@ def _unroll_sequence(
             glossy_valid[:, frame_index],
             geometry_valid[:, frame_index],
         )
+        if history_dropout_probability > 0.0 and frame_index > 0:
+            keep_history = (
+                torch.rand(
+                    (batch_size, 1, 1, 1),
+                    device=recurrent_input.device,
+                ) >= history_dropout_probability
+            ).to(dtype=recurrent_input.dtype)
+            recurrent_input = torch.cat(
+                (
+                    recurrent_input[:, :9],
+                    recurrent_input[:, 9:] * keep_history,
+                ),
+                dim=1,
+            )
         prediction = model(recurrent_input)
         frame_target = target[:, frame_index]
         frame_mask = mask[:, frame_index]
@@ -397,6 +421,12 @@ def parse_arguments() -> argparse.Namespace:
         default=None,
         help="Base width (default: 16 baseline, 64 teacher)",
     )
+    parser.add_argument(
+        "--architecture", choices=SUPPORTED_ARCHITECTURES, default="legacy"
+    )
+    parser.add_argument(
+        "--normalization", choices=SUPPORTED_NORMALIZATIONS, default=None
+    )
     parser.add_argument("--learning-rate", type=float, default=1e-4)
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--gradient-clip", type=float, default=1.0)
@@ -456,6 +486,10 @@ def parse_arguments() -> argparse.Namespace:
 
 def main() -> None:
     arguments = parse_arguments()
+    if arguments.normalization is None:
+        arguments.normalization = (
+            "groupnorm" if arguments.architecture == "legacy" else "none"
+        )
     if arguments.steps <= 0:
         raise ValueError("steps must be positive")
     if arguments.clip_length < 0:
@@ -524,7 +558,11 @@ def main() -> None:
         else 16
     )
     model = (
-        create_teacher_unet(base_channels)
+        create_teacher_unet(
+            base_channels,
+            architecture=arguments.architecture,
+            normalization=arguments.normalization,
+        )
         if arguments.model == "teacher"
         else create_baseline_unet(base_channels)
     ).to(device)
@@ -727,6 +765,8 @@ def main() -> None:
             "input_channels": 15,
             "output_channels": 3,
             "model": arguments.model,
+            "architecture": getattr(model, "architecture", "legacy"),
+            "normalization": getattr(model, "normalization_name", "groupnorm"),
             "base_channels": base_channels,
             "hidden_feature_channels": getattr(
                 model,
@@ -772,6 +812,8 @@ def main() -> None:
         "mask_ratios": mask_ratios,
         "minimum_mask_fraction": arguments.minimum_mask_fraction,
         "model": arguments.model,
+        "architecture": getattr(model, "architecture", "legacy"),
+        "normalization": getattr(model, "normalization_name", "groupnorm"),
         "base_channels": base_channels,
         "hidden_feature_channels": getattr(
             model,
