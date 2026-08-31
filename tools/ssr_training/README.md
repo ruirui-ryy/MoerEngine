@@ -682,23 +682,57 @@ history distribution.
 ```powershell
 python tools/ssr_training/train_student.py `
     D:\Datasets\MoerSSR\v2\pilot_train `
-    --teacher-checkpoint D:\Datasets\MoerSSR\models\teacher_v2_base32_paper\teacher_best.pt `
+    --teacher-checkpoint D:\Datasets\MoerSSR\models\teacher_multiscene_v2_color_960\teacher_best.pt `
     --validation-root D:\Datasets\MoerSSR\v2\pilot_validation `
-    --output-directory D:\Datasets\MoerSSR\models\student_v2_paper_kd `
+    --output-directory D:\Datasets\MoerSSR\models\student_multiscene_v2_color_960 `
     --epochs 400 `
+    --clip-length 10 `
+    --crop-size 256 `
+    --deployment-scale-probability 1 `
+    --deployment-scale-factor 2 `
+    --sequence-sampling scene-path-balanced `
+    --crop-sampling energy-stratified `
+    --mask-crop-probability 0.45 `
+    --high-energy-crop-probability 0.25 `
+    --high-chroma-crop-probability 0.20 `
+    --dark-crop-probability 0.10 `
     --architecture paper `
     --normalization none `
     --base-channels 8 `
+    --masked-l1-weight 0.15 `
+    --masked-chroma-weight 0.10 `
+    --masked-chroma-direction-weight 0.05 `
+    --target-chroma-gain 4 `
+    --spatial-weight 0.9 `
+    --temporal-weight 0.1 `
+    --history-dropout-probability 0.05 `
+    --gt-weight 1 `
+    --kd-weight 1 `
+    --feature-weight 1 `
     --batch-size 1 `
     --num-workers 4 `
     --amp `
     --device cuda
 ```
 
+For a fixed 960x540 deployment model trained from 1920x1080 captures, use
+`--deployment-scale-probability 1 --deployment-scale-factor 2`. Student and
+Teacher then observe the same runtime downsampling contract. High-chroma crop
+sampling and the three masked color losses are shared with Teacher training so
+distillation does not silently return to the old native-crop, luminance-heavy
+distribution. Optional history dropout applies to both the Student and frozen
+Teacher input for that frame; validation always keeps recurrence intact.
+
 The best checkpoint is selected by validation `L_gt`, not the KD training
 objective, so Student checkpoints remain comparable using the held-out GT.
 `student_latest.pt` restores Student, `T_align`, AdamW, AMP scaler, sampler,
 augmentation, and crop RNG state. Resume requires the same Teacher checkpoint.
+
+To run a controlled low-learning-rate fine-tune from the best Student without
+restoring the old AdamW moments or epoch/best-metric state, use
+`--initialize-from student_best.pt` and write to a new output directory. This
+is intentionally different from `--resume`, which is only for continuing an
+interrupted run exactly.
 Set `--feature-weight 0` for output-only KD. Set `--kd-weight 0` for the direct
 Student ablation; this fast path skips all Teacher forward passes rather than
 computing discarded guidance.

@@ -148,6 +148,7 @@ def _unroll_student_sequence(
     gt_weight: float,
     kd_weight: float,
     feature_weight: float,
+    history_dropout_probability: float = 0.0,
 ) -> dict[str, Any]:
     """Unroll Student history and distill Teacher on the exact same inputs."""
 
@@ -161,6 +162,8 @@ def _unroll_student_sequence(
         geometry_valid,
     ) = _sequence_tensors(sample)
     batch_size, frame_count, _, height, width = current.shape
+    if not 0.0 <= history_dropout_probability <= 1.0:
+        raise ValueError("history_dropout_probability must be in [0,1]")
     previous_prediction = torch.zeros(
         (batch_size, 3, height, width),
         dtype=current.dtype,
@@ -183,6 +186,20 @@ def _unroll_student_sequence(
             glossy_valid[:, frame_index],
             geometry_valid[:, frame_index],
         )
+        if history_dropout_probability > 0.0 and frame_index > 0:
+            keep_history = (
+                torch.rand(
+                    (batch_size, 1, 1, 1),
+                    device=recurrent_input.device,
+                ) >= history_dropout_probability
+            ).to(dtype=recurrent_input.dtype)
+            recurrent_input = torch.cat(
+                (
+                    recurrent_input[:, :9],
+                    recurrent_input[:, 9:] * keep_history,
+                ),
+                dim=1,
+            )
         student_output, student_feature = student.forward_with_features(recurrent_input)
         frame_mask = mask[:, frame_index]
         gt_spatial, frame_ms_ssim, frame_vgg = _spatial_components(
@@ -282,6 +299,7 @@ def _run_epoch(
     sampled_groups: Counter[str] = Counter()
     sampled_paths: Counter[str] = Counter()
     sampled_crops: Counter[str] = Counter()
+    sampled_deployment_scales: Counter[str] = Counter()
     batch_count = 0
     context = nullcontext() if is_training else torch.no_grad()
     trainable_parameters = list(student.parameters()) + list(alignment.parameters())
@@ -296,6 +314,15 @@ def _run_epoch(
                 sampled_paths[sequence_paths.get(resolved, "unknown")] += 1
             for category in batch.get("crop_sampling_category", []):
                 sampled_crops[str(category)] += 1
+            for scaled in batch.get("deployment_scaled", []):
+                is_scaled = (
+                    bool(scaled.item())
+                    if hasattr(scaled, "item")
+                    else bool(scaled)
+                )
+                sampled_deployment_scales[
+                    "scaled" if is_scaled else "native"
+                ] += 1
             if optimizer is not None:
                 optimizer.zero_grad(set_to_none=True)
             with torch.autocast(
@@ -315,6 +342,11 @@ def _run_epoch(
                     gt_weight=arguments.gt_weight,
                     kd_weight=arguments.kd_weight,
                     feature_weight=arguments.feature_weight,
+                    history_dropout_probability=(
+                        arguments.history_dropout_probability
+                        if is_training
+                        else 0.0
+                    ),
                 )
             values = [result[name] for name in METRIC_NAMES]
             non_finite = [
@@ -364,6 +396,9 @@ def _run_epoch(
     metrics["sampled_groups"] = dict(sorted(sampled_groups.items()))
     metrics["sampled_paths"] = dict(sorted(sampled_paths.items()))
     metrics["sampled_crop_categories"] = dict(sorted(sampled_crops.items()))
+    metrics["sampled_deployment_scales"] = dict(
+        sorted(sampled_deployment_scales.items())
+    )
     if device.type == "cuda":
         torch.cuda.synchronize(device)
         divisor = 1024.0 * 1024.0
@@ -415,6 +450,11 @@ def _create_losses(
             ms_ssim_weight=arguments.ms_ssim_weight,
             vgg_weight=arguments.vgg_weight,
             masked_l1_weight=arguments.masked_l1_weight,
+            masked_chroma_weight=arguments.masked_chroma_weight,
+            masked_chroma_direction_weight=(
+                arguments.masked_chroma_direction_weight
+            ),
+            target_chroma_gain=arguments.target_chroma_gain,
             vgg_weights_path=arguments.vgg_weights,
             vgg_download_directory=arguments.vgg_download_directory,
         ).to(device)
@@ -433,11 +473,27 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--clip-length", type=int, default=10)
     parser.add_argument("--clip-stride", type=int, default=1)
     parser.add_argument("--crop-size", type=int, default=256)
+    parser.add_argument(
+        "--deployment-scale-probability",
+        type=float,
+        default=0.0,
+        help=(
+            "Probability of loading crop-size * deployment-scale-factor and "
+            "downsampling it with the runtime feature contract."
+        ),
+    )
+    parser.add_argument(
+        "--deployment-scale-factor",
+        type=int,
+        default=4,
+        help="Linear source-crop scale for deployment-distribution samples",
+    )
     parser.add_argument("--minimum-mask-fraction", type=float, default=0.01)
     parser.add_argument("--sequence-sampling", choices=("shuffle", "scene-balanced", "scene-path-balanced"), default="scene-path-balanced")
     parser.add_argument("--crop-sampling", choices=("mask", "energy-stratified"), default="energy-stratified")
     parser.add_argument("--mask-crop-probability", type=float, default=0.6)
     parser.add_argument("--high-energy-crop-probability", type=float, default=0.3)
+    parser.add_argument("--high-chroma-crop-probability", type=float, default=0.0)
     parser.add_argument("--dark-crop-probability", type=float, default=0.1)
     parser.add_argument("--validation-fraction", type=float, default=0.1)
     parser.add_argument("--batch-size", type=int, default=1)
@@ -477,11 +533,38 @@ def parse_arguments() -> argparse.Namespace:
             "color/energy-collapse diagnostic."
         ),
     )
+    parser.add_argument(
+        "--masked-chroma-weight",
+        type=float,
+        default=0.0,
+        help="Blend masked YCoCg opponent-chroma L1 into the paper loss",
+    )
+    parser.add_argument(
+        "--target-chroma-gain",
+        type=float,
+        default=0.0,
+        help="Increase chroma-loss weight on saturated GT pixels",
+    )
+    parser.add_argument(
+        "--masked-chroma-direction-weight",
+        type=float,
+        default=0.0,
+        help="Blend target-chroma-weighted angular hue loss into the paper loss",
+    )
     parser.add_argument("--vgg-weights", type=Path, default=None)
     parser.add_argument("--vgg-download-directory", type=Path, default=None)
     parser.add_argument("--spatial-weight", type=float, default=0.9)
     parser.add_argument("--temporal-weight", type=float, default=0.1)
     parser.add_argument("--temporal-epsilon", type=float, default=1e-3)
+    parser.add_argument(
+        "--history-dropout-probability",
+        type=float,
+        default=0.0,
+        help=(
+            "Per-clip-frame probability of clearing both recurrent histories "
+            "during training; validation always uses intact recurrence"
+        ),
+    )
     parser.add_argument("--gt-weight", type=float, default=1.0)
     parser.add_argument("--kd-weight", type=float, default=1.0)
     parser.add_argument("--feature-weight", type=float, default=1.0)
@@ -490,26 +573,57 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--no-rotation", action="store_true")
     parser.add_argument("--amp", action="store_true")
     parser.add_argument("--checkpoint-every", type=int, default=1)
-    parser.add_argument("--resume", type=Path, default=None)
+    checkpoint_mode = parser.add_mutually_exclusive_group()
+    checkpoint_mode.add_argument(
+        "--resume",
+        type=Path,
+        default=None,
+        help=(
+            "Continue an interrupted run, including optimizer, AMP scaler, "
+            "epoch counters, best metric, and RNG state"
+        ),
+    )
+    checkpoint_mode.add_argument(
+        "--initialize-from",
+        type=Path,
+        default=None,
+        help=(
+            "Fine-tune from Student and alignment weights only; start a fresh "
+            "optimizer, epoch counter, best metric, and RNG stream"
+        ),
+    )
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--device", default="auto")
     return parser.parse_args()
 
 
 def _validate_arguments(arguments: argparse.Namespace) -> None:
-    for name in ("epochs", "clip_length", "clip_stride", "crop_size", "batch_size", "base_channels", "checkpoint_every"):
+    for name in (
+        "epochs",
+        "clip_length",
+        "clip_stride",
+        "crop_size",
+        "deployment_scale_factor",
+        "batch_size",
+        "base_channels",
+        "checkpoint_every",
+    ):
         if getattr(arguments, name) <= 0:
             raise ValueError(f"{name.replace('_', '-')} must be positive")
     if not arguments.teacher_checkpoint.is_file():
         raise FileNotFoundError(arguments.teacher_checkpoint)
     if arguments.resume is not None and not arguments.resume.is_file():
         raise FileNotFoundError(arguments.resume)
+    if arguments.initialize_from is not None and not arguments.initialize_from.is_file():
+        raise FileNotFoundError(arguments.initialize_from)
     if arguments.num_workers < 0 or arguments.steps_per_epoch < 0 or arguments.validation_steps < 0:
         raise ValueError("worker and step limits must be non-negative")
     if not 0.0 <= arguments.validation_fraction < 1.0:
         raise ValueError("validation-fraction must be in [0,1)")
     if not 0.0 <= arguments.minimum_mask_fraction <= 1.0:
         raise ValueError("minimum-mask-fraction must be in [0,1]")
+    if not 0.0 <= arguments.deployment_scale_probability <= 1.0:
+        raise ValueError("deployment-scale-probability must be in [0,1]")
     if not 0.0 <= arguments.horizontal_flip_probability <= 1.0:
         raise ValueError("horizontal-flip-probability must be in [0,1]")
     if not 0.0 <= arguments.vertical_flip_probability <= 1.0:
@@ -526,19 +640,33 @@ def _validate_arguments(arguments: argparse.Namespace) -> None:
         raise ValueError("at least one spatiotemporal component must be positive")
     if arguments.ms_ssim_weight < 0.0 or arguments.vgg_weight < 0.0:
         raise ValueError("paper spatial component weights must be non-negative")
-    if not 0.0 <= arguments.masked_l1_weight <= 1.0:
-        raise ValueError("masked-l1-weight must be in [0,1]")
-    if arguments.spatial_loss != "paper" and arguments.masked_l1_weight > 0.0:
-        raise ValueError("masked-l1-weight is only valid with --spatial-loss paper")
+    auxiliary_weights = (
+        arguments.masked_l1_weight,
+        arguments.masked_chroma_weight,
+        arguments.masked_chroma_direction_weight,
+    )
+    if any(value < 0.0 for value in auxiliary_weights):
+        raise ValueError("masked auxiliary weights must be non-negative")
+    if sum(auxiliary_weights) > 1.0:
+        raise ValueError("masked auxiliary weights must sum to at most one")
+    if arguments.target_chroma_gain < 0.0:
+        raise ValueError("target-chroma-gain must be non-negative")
+    if arguments.spatial_loss != "paper" and any(
+        value > 0.0 for value in auxiliary_weights
+    ):
+        raise ValueError("masked auxiliary weights require --spatial-loss paper")
     if arguments.spatial_loss == "paper" and arguments.ms_ssim_weight == 0.0 and arguments.vgg_weight == 0.0:
         raise ValueError("at least one paper spatial component must be positive")
     probabilities = (
         arguments.mask_crop_probability,
         arguments.high_energy_crop_probability,
+        arguments.high_chroma_crop_probability,
         arguments.dark_crop_probability,
     )
     if any(value < 0.0 for value in probabilities) or sum(probabilities) <= 0.0:
         raise ValueError("crop probabilities must be non-negative and sum above zero")
+    if not 0.0 <= arguments.history_dropout_probability <= 1.0:
+        raise ValueError("history-dropout-probability must be in [0,1]")
     if arguments.architecture == "legacy" and arguments.normalization != "groupnorm":
         raise ValueError("legacy architecture requires --normalization groupnorm")
 
@@ -634,7 +762,10 @@ def main() -> None:
         crop_sampling=arguments.crop_sampling,
         mask_crop_probability=arguments.mask_crop_probability,
         high_energy_crop_probability=arguments.high_energy_crop_probability,
+        high_chroma_crop_probability=arguments.high_chroma_crop_probability,
         dark_crop_probability=arguments.dark_crop_probability,
+        deployment_scale_probability=arguments.deployment_scale_probability,
+        deployment_scale_factor=arguments.deployment_scale_factor,
         seed=arguments.seed,
         random_crop_each_access=True,
     )
@@ -650,6 +781,8 @@ def main() -> None:
         clip_stride=arguments.clip_stride,
         crop_size=arguments.crop_size,
         minimum_mask_fraction=arguments.minimum_mask_fraction,
+        deployment_scale_probability=arguments.deployment_scale_probability,
+        deployment_scale_factor=arguments.deployment_scale_factor,
         seed=arguments.seed + 1,
         random_crop_each_access=False,
     ) if validation_sequences else None
@@ -690,6 +823,26 @@ def main() -> None:
     start_epoch = 1
     global_step = 0
     best_validation_loss = float("inf")
+    if arguments.initialize_from is not None:
+        checkpoint = torch.load(
+            arguments.initialize_from,
+            map_location=device,
+            weights_only=False,
+        )
+        if checkpoint.get("model") != "student" or int(checkpoint["base_channels"]) != arguments.base_channels:
+            raise ValueError("Initialization checkpoint does not match this Student architecture")
+        if checkpoint_architecture(checkpoint) != arguments.architecture:
+            raise ValueError("Initialization checkpoint uses a different Student architecture")
+        if checkpoint_normalization(checkpoint) != arguments.normalization:
+            raise ValueError("Initialization checkpoint uses a different normalization")
+        if Path(checkpoint["teacher_checkpoint"]).resolve() != teacher_path:
+            raise ValueError("Initialization checkpoint was distilled from a different Teacher")
+        student.load_state_dict(checkpoint["model_state_dict"])
+        alignment.load_state_dict(checkpoint["alignment_state_dict"])
+        print(
+            f"Fine-tune initialization={arguments.initialize_from.resolve()} "
+            f"(source epoch {checkpoint.get('epoch', 'unknown')}); optimizer and metrics reset"
+        )
     if arguments.resume is not None:
         checkpoint = torch.load(arguments.resume, map_location=device, weights_only=False)
         if checkpoint.get("model") != "student" or int(checkpoint["base_channels"]) != arguments.base_channels:
@@ -779,7 +932,11 @@ def main() -> None:
             + (f", gradient_overflows={train_metrics['gradient_overflow_steps']}" if train_metrics["gradient_overflow_steps"] else "")
         )
         print(f"  kd_output={train_metrics['kd_output_loss']:.6f}, kd_feature={train_metrics['kd_feature_loss']:.6f}")
-        print(f"  sampled groups={train_metrics['sampled_groups']}, crops={train_metrics['sampled_crop_categories']}")
+        print(
+            f"  sampled groups={train_metrics['sampled_groups']}, "
+            f"crops={train_metrics['sampled_crop_categories']}, "
+            f"deployment={train_metrics['sampled_deployment_scales']}"
+        )
         print(f"  sampled paths={train_metrics['sampled_paths']}")
         validation_value = validation_metrics["gt_loss"] if validation_metrics else train_metrics["gt_loss"]
         is_best = validation_value < best_validation_loss

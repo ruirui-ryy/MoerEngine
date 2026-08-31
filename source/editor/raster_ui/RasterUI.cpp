@@ -549,7 +549,10 @@ void RasterUI::ShowConfig() {
         ImGui::BeginDisabled(m_config.ssr_sequence_is_capturing);
         ImGui::Checkbox("Enable Neural SSR (TensorRT)", &m_config.ssr_neural_enabled);
         ImGui::EndDisabled();
-        const char* neural_models[] = {"Student", "Teacher (multi-scene v2, 960x540)"};
+        const char* neural_models[] = {
+            "Student (multi-scene v2, 960x540)",
+            "Teacher (multi-scene v2, 960x540)",
+        };
         if (ImGui::Combo(
                 "Neural Model",
                 &m_config.ssr_neural_model,
@@ -577,7 +580,7 @@ void RasterUI::ShowConfig() {
             ,
             m_config.ssr_neural_model == 1
                 ? "neural_ssr_teacher_multiscene_v2_color_960x540.onnx (Sponza fallback enabled)"
-                : "neural_ssr_student.onnx"
+                : "neural_ssr_student.onnx (multi-scene v2 color, 960x540)"
         );
         ImGui::TextDisabled(
             "Neural SSR replaces the realtime reflection composite only. "

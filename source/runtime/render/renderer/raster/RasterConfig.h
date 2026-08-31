@@ -329,7 +329,7 @@ struct RasterConfig {
     // Neural SSR runtime. These fields remain present in non-CUDA builds so
     // UI/config code can report that the optional backend is unavailable.
     bool          ssr_neural_enabled                 = false;
-    int           ssr_neural_model                   = 1; // 0: Student, 1: Teacher
+    int           ssr_neural_model                   = 0; // 0: Student, 1: Teacher
     int           ssr_neural_view                    = 0; // 0: composite, 1: raw prediction, 2: masked prediction
     bool          ssr_neural_snapshot_requested      = false;
     bool          ssr_neural_reload_requested        = false;

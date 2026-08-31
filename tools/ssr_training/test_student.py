@@ -28,6 +28,9 @@ class StudentModelTests(unittest.TestCase):
             ms_ssim_weight=0.9,
             vgg_weight=0.0,
             masked_l1_weight=0.05,
+            masked_chroma_weight=0.10,
+            masked_chroma_direction_weight=0.05,
+            target_chroma_gain=4.0,
             vgg_weights=None,
             vgg_download_directory=None,
             temporal_epsilon=1e-3,
@@ -35,6 +38,9 @@ class StudentModelTests(unittest.TestCase):
         spatial, _ = _create_losses(arguments, torch.device("cpu"))
         self.assertIsInstance(spatial, PaperSpatialLoss)
         self.assertEqual(spatial.masked_l1_weight, 0.05)
+        self.assertEqual(spatial.masked_chroma_weight, 0.10)
+        self.assertEqual(spatial.masked_chroma_direction_weight, 0.05)
+        self.assertEqual(spatial.target_chroma_gain, 4.0)
 
     def test_student_is_compact_and_exposes_final_decoder_feature(self) -> None:
         student = create_student_unet(16)
@@ -114,6 +120,38 @@ class StudentModelTests(unittest.TestCase):
         result["objective_loss"].backward()
         self.assertTrue(all(p.grad is None for p in teacher.parameters()))
         self.assertTrue(all(p.grad is None for p in alignment.parameters()))
+
+    def test_history_dropout_clears_recurrent_inputs(self) -> None:
+        student = create_student_unet(2)
+        teacher = create_teacher_unet(2)
+        alignment = StudentFeatureAlignment(2, 2)
+        sample = {
+            "current": torch.rand(1, 2, 9, 16, 16),
+            "target": torch.rand(1, 2, 3, 16, 16),
+            "mask": torch.ones(1, 2, 1, 16, 16),
+            "glossy_grid": torch.zeros(1, 2, 16, 16, 2),
+            "geometry_grid": torch.zeros(1, 2, 16, 16, 2),
+            "glossy_valid": torch.ones(1, 2, 1, 16, 16),
+            "geometry_valid": torch.ones(1, 2, 1, 16, 16),
+        }
+        result = _unroll_student_sequence(
+            student,
+            teacher,
+            alignment,
+            MaskedL1Loss(),
+            TemporalSmapeLoss(),
+            sample,
+            spatial_weight=0.9,
+            temporal_weight=0.1,
+            gt_weight=1.0,
+            kd_weight=1.0,
+            feature_weight=1.0,
+            history_dropout_probability=1.0,
+        )
+        self.assertEqual(
+            int(torch.count_nonzero(result["recurrent_inputs"][1][:, 9:])),
+            0,
+        )
 
 
 if __name__ == "__main__":
