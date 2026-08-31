@@ -404,6 +404,18 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--clip-stride", type=int, default=None)
     parser.add_argument("--crop-size", type=int, default=None)
     parser.add_argument(
+        "--crop-width",
+        type=int,
+        default=None,
+        help="Rectangular output crop width; use together with --crop-height",
+    )
+    parser.add_argument(
+        "--crop-height",
+        type=int,
+        default=None,
+        help="Rectangular output crop height; use together with --crop-width",
+    )
+    parser.add_argument(
         "--deployment-scale-probability",
         type=float,
         default=None,
@@ -470,10 +482,18 @@ def _validate_arguments(arguments: argparse.Namespace) -> None:
         raise FileNotFoundError(arguments.checkpoint)
     if not arguments.dataset_root.exists():
         raise FileNotFoundError(arguments.dataset_root)
-    for name in ("clip_length", "clip_stride", "crop_size"):
+    for name in ("clip_length", "clip_stride", "crop_size", "crop_width", "crop_height"):
         value = getattr(arguments, name)
         if value is not None and value <= 0:
             raise ValueError(f"{name.replace('_', '-')} must be positive")
+    rectangular_crop = (
+        arguments.crop_width is not None,
+        arguments.crop_height is not None,
+    )
+    if rectangular_crop[0] != rectangular_crop[1]:
+        raise ValueError("crop-width and crop-height must be provided together")
+    if arguments.crop_size is not None and rectangular_crop[0]:
+        raise ValueError("crop-size cannot be combined with crop-width/crop-height")
     if (
         arguments.deployment_scale_probability is not None
         and not 0.0 <= arguments.deployment_scale_probability <= 1.0
@@ -530,9 +550,13 @@ def main() -> None:
     clip_stride = arguments.clip_stride or int(
         _checkpoint_argument(checkpoint, "clip_stride", 1)
     )
-    crop_size = arguments.crop_size or int(
-        _checkpoint_argument(checkpoint, "crop_size", 256)
-    )
+    crop_size: int | tuple[int, int]
+    if arguments.crop_width is not None:
+        crop_size = (arguments.crop_height, arguments.crop_width)
+    else:
+        crop_size = arguments.crop_size or int(
+            _checkpoint_argument(checkpoint, "crop_size", 256)
+        )
     deployment_scale_probability = (
         arguments.deployment_scale_probability
         if arguments.deployment_scale_probability is not None
