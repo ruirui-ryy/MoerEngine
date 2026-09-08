@@ -8,8 +8,33 @@
 
 > 注：MoerEngine目前仍处于早期开发阶段，功能和性能均不完善，并正在进行小范围重构。
 
+## Neural SSR 论文复现（`ssr` 分支）
+
+本分支在 MoerEngine 的光栅化渲染管线中复现 *Lightweight Neural Screen-Space Reflections for Mobile Rendering*，完成了从数据采集、Teacher 训练、Student 蒸馏到 ONNX/TensorRT 引擎推理的端到端流程。
+
+![Sponza Neural SSR 同一帧效果对比](README/neural-ssr-sponza-comparison.png)
+
+上图使用同一 Sponza 测试序列对比 1 spp stochastic SSR、Ground Truth、Teacher 和 Student。线性 HDR 反射在相同的 Reinhard 显示条件下可视化，指标仅在有效反射区域内统计。
+
+| 方法 | Masked L1 ↓ | 相对 1 spp 降低 | 亮度保持率 | 色度保持率 |
+| --- | ---: | ---: | ---: | ---: |
+| 1 spp stochastic SSR | 0.2031 | 基线 | - | - |
+| Teacher（11.26M 参数） | **0.1559** | **23.24%** | 87.58% | 83.99% |
+| Student（0.129M 参数） | 0.1781 | 12.32% | **95.24%** | 42.66% |
+
+当前成果：
+
+- 实现论文规模的五层 Teacher/Student U-Net，Student 约比 Teacher 小 87 倍；
+- 支持 15 通道当前辐射、反射波瓣、命中数据与双历史帧输入；
+- 支持 GT 时空监督、Teacher 输出/中间特征蒸馏、训练恢复与独立验证；
+- 支持固定 960×540 模型导出、ONNX 数值一致性检查与 TensorRT 运行时切换；
+- Teacher 已能稳定恢复反射结构与大部分色彩；Student 取得了明显的参数和推理成本优势，但仍存在色度不足和时序闪烁，后续将尝试辐射/历史与几何辅助特征分流的轻量 Student。
+
+训练、评估、诊断、导出及引擎部署方法见 [Neural SSR 训练文档](./tools/ssr_training/README.md)。
+
 ## 目录
 
+- [Neural SSR 论文复现](#neural-ssr-论文复现ssr-分支)
 - [1. 如何构建](#1-如何构建)
 - [2. 如何使用](#2-如何使用)
   - [2.1 特性](#21-特性)
